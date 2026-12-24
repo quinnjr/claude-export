@@ -343,7 +343,9 @@ def series(*turns):
 
 class Round102(Base):
     def records_with(self, lines, text):
-        return [i for i, x in enumerate(lines) if '"uuid"' in x and json.dumps(text)[1:-1] in x]
+        found = [i for i, x in enumerate(lines) if '"uuid"' in x and text in x]
+        self.assertTrue(found, text)
+        return found
 
     def test_repeated_prompt_lost(self):
         s = series(("PROMPT_A hello there", "REPLY_A hi"), ("continue", "REPLY_B part two"), ("continue", "REPLY_C part three"), ("PROMPT_D ok", "REPLY_D done"))
