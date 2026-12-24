@@ -10242,6 +10242,19 @@ SECRET_LINE_RE = re.compile(
 )
 
 
+def generated_secret(value: str) -> bool:
+    """A value that can only be a generated secret, safe to mask wherever it
+    appears: long, letters and digits, random-looking."""
+    return (
+        isinstance(value, str) and 10 <= len(value) <= 400 and re.fullmatch(r"[\w+/=.~@!#%^*-]+", value) is not None
+        and re.search(r"\d", value) is not None and re.search(r"[A-Za-z]", value) is not None
+        and (re.fullmatch(r"(?=[0-9a-f]*[a-f])[0-9a-f]{16,}", value) is not None or generated_word(value))
+        and re.fullmatch(r"[a-z]+\d{1,4}|\d+[a-z]+|v?\d+(?:\.\d+)+\w*", value) is None
+        and re.search(r"[A-Z]-[A-Z]|[a-z]-[a-z]|\d-\d", value) is None  # (a character class: `A-Za-z0-9_`)
+        and re.match(r"[+/=.~@!#%^*_-]", value) is None  # (code: `+data.b64encode`)
+    )
+
+
 def learn_named(redactor: "Redactor", record: dict, seen: set) -> None:
     """Learn the secrets a record names, quickly: only lines that give a
     secret's value (`password: X`, `TOKEN=X`, `auth token X`) and, after a
@@ -10269,7 +10282,15 @@ def learn_named(redactor: "Redactor", record: dict, seen: set) -> None:
             key = hash(chunk)
             if key not in seen:
                 seen.add(key)
-                redactor.text(chunk)
+                # (through a scratch masker: a line out of its context can
+                # be misread, so only values that look generated are kept)
+                scratch = Redactor(True)
+                found: list[tuple[str, bool]] = []
+                scratch.remember = lambda v, *a, password=False, **k: found.append((v, password))
+                scratch.text(chunk)
+                for value, password in found:
+                    if generated_secret(value):
+                        redactor.remember(value, password=password)
 
 
 def select_subagents(path: Path, chain: list[dict], args) -> list[Path]:

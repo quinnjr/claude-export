@@ -79,6 +79,18 @@ class LearnedUnshown(unittest.TestCase):
             self.assertNotIn(v, r.echo(r.text("The agent found %s." % v)), text)
 
 
+class NotLearnedUnshown(unittest.TestCase):
+    """Words, labels and code in an unshown transcript are never learned."""
+
+    def test_plain(self):
+        for text in ("password: python3", "password: letmein", "    pattern = r'[A-Za-z0-9_+/=.@!#$%^&*~-]{9,}'", "TOKEN=+data64.b64encode(x)",
+                     "password:\n  min_length: 12", "secret_key: settings.SECRET_KEY", "auth token: v1.2.3"):
+            r = ce.Redactor(True)
+            ce.learn_named(r, {"message": {"role": "user", "content": [{"type": "tool_result", "content": text}]}}, set())
+            for word in ("python3", "letmein", "A-Za-z0-9_", "data64", "min_length", "settings", "v1.2.3"):
+                self.assertEqual(r.echo("see " + word + " here"), "see " + word + " here", (text, word))
+
+
 class Kept(unittest.TestCase):
     def test_unchanged(self):
         for t in (
