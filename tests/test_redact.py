@@ -103,6 +103,14 @@ class Round100Secrets(unittest.TestCase):
         out = masked("HRKU-aB3dE5gH7jK9mN1pQ3sT5vX7zB9dF1h\nnpm_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789")
         self.assertNotIn(ce.MASK + ce.MASK, out)
 
+    def test_round102_forms(self):
+        for t, v in (('"password": os.environ.get("PG", "%s")', "Hunter2Pass!"), ('DB_PASS = os.environ.get("DB_PASS", default="%s")', "Qw3rtyUiop"),
+                     ('SECRET_KEY_BASE = os.environ.get("SKB", "%s")', "a8f9d7e6c5b4a3f2e1d0"), ("Recovery codes:\n%s  7d1e-0a3f", "4f8a-2b9c"),
+                     ("keys:\n- %s\n- 9f8e7d6c5b4a3210", "0a1b2c3d4e5f6789"), ("$ echo admin:Hunter22pw | base64\n%s", "YWRtaW46SHVudGVyMjJwdwo=")):
+            self.assertNotIn(v, masked(t % v), t)
+        for t in ("ssh host 'docker pull node:20-alpine@sha256:abc'", "$ echo hello | base64\naGVsbG8K", "keys: ctrl, alt, shift", "monkeys: 0a1b2c3d4e5f6789"):
+            self.assertEqual(masked(t), t, t)
+
     def test_punctuation_kept(self):
         self.assertEqual(masked("(Xk9mPq2rT7vL) is my password"), "(%s) is my password" % ce.MASK)
         self.assertEqual(masked("Xk9mPq2rT7vL, is my password"), "%s, is my password" % ce.MASK)
