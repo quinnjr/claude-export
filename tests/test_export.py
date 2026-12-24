@@ -288,6 +288,38 @@ class Round101(Base):
         ):
             self.check(name, changed, s)
 
+    def test_text_documents_and_search_results(self):
+        s = Session()
+        s.prompt([{"type": "text", "text": "read this"}, {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "DOCBODY-PROMPT-XYZ"}}])
+        s.call("t1", "mcp__x__get", {"q": "a"})
+        s.result("t1", [
+            {"type": "document", "source": {"type": "content", "content": [{"type": "text", "text": "DOCBODY-RESULT-XYZ"}]}},
+            {"type": "search_result", "title": "T", "source": "S", "content": 5},
+            {"type": "search_result", "title": "T2", "source": "S2", "content": "SR-PLAIN-STRING"},
+            {"type": "search_result", "title": "T3", "source": "S3", "content": [{"type": "text", "text": "SR-LIST-TEXT"}]},
+        ])
+        s.reply("done")
+        out, err, code = self.run_tool(s.write(self.dir / "a"), "--tools", "full")
+        self.assertEqual(code, 0, err[-1500:])
+        for w in ("DOCBODY-PROMPT-XYZ", "DOCBODY-RESULT-XYZ", "SR-PLAIN-STRING", "SR-LIST-TEXT", "done"):
+            self.assertIn(w, out)
+
+    def test_prompt_cut_before_its_text_keeps_attachment(self):
+        doc = {"type": "document", "title": "spec.pdf", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0x"}}
+        for content in ([{"type": "text", "text": "prompt number 1 look at this"}, doc], [doc, {"type": "text", "text": "prompt number 1 look at this"}], [IMG, {"type": "text", "text": "prompt number 1 look at this"}]):
+            s = image_session(content)
+            lines = s.jsonl()
+            line = lines[3]
+            starts = [line.index('"message":{') + 12, line.index('"content":[') + 12, line.index('"content":[') + 30]
+            for cut in starts:
+                out, _, _ = self.run_tool(s.write(self.dir / "c", lines[:3] + [line[:cut]] + lines[4:]))
+                body = out[out.find("REPLY_A"):]
+                note = "document attached: spec.pdf" if content[0] is doc or content[1] is doc else "image attached"
+                self.assertIn("prompt number 1 look at this", body, cut)
+                self.assertIn(note, body, (content[0].get("type"), cut))
+                first = body.find(note) < body.find("prompt number 1 look at this")
+                self.assertEqual(first, content[0].get("type") != "text", (content[0].get("type"), cut))
+
     def test_mark_on_every_line(self):
         s = self.build()
         _, err = self.check("bom", ["\ufeff" + x for x in s.jsonl()], s)

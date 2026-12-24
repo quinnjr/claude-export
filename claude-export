@@ -436,7 +436,25 @@ def attachment_note(block) -> str:
         return ""
     source = block.get("source") if isinstance(block.get("source"), dict) else {}
     name = next((v for v in (block.get("title"), block.get("name"), block.get("filename"), source.get("filename")) if isinstance(v, str) and v.strip()), "")
-    return f"_[{'file' if kind == 'container_upload' else kind} attached{': ' + one_line(name, 120) if name else ''}]_"
+    note = f"_[{'file' if kind == 'container_upload' else kind} attached{': ' + one_line(name, 120) if name else ''}]_"
+    body = document_text(block)
+    return note + "\n\n" + fence(body) if body.strip() else note
+
+
+def document_text(block) -> str:
+    """The text of a document given as text or as content blocks, not a file."""
+    if not isinstance(block, dict) or block.get("type") != "document" or not isinstance(block.get("source"), dict):
+        return ""
+    source = block["source"]
+    if source.get("type") == "text":
+        return as_str(source.get("data"))
+    if source.get("type") == "content":
+        content = source.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return "\n".join(as_str(x.get("text")) for x in content if isinstance(x, dict) and x.get("type") == "text")
+    return ""
 
 
 def as_str(v) -> str:
@@ -1091,6 +1109,7 @@ def damaged_records(line: str, number: int) -> list[dict]:
                     json_string_end(part, m.end()) < len(part) for m in re.finditer(r'(?:"role":"user","content"|"type":"queued_command","prompt"):"', part)
                 )) or (bool(text.strip()) and whole is not None),
                 **({"_attached": attached} if attached else {}),
+                **({"_attached_first": True} if attached and next((b.get("type") for b in whole["content"] if isinstance(b, dict) and (b.get("type") == "text" or attachment_note(b))), "") != "text" else {}),
                 "harness": '"isMeta":true' in part or '"isCompactSummary":true' in part or re.search(r'"origin":\{"kind":"(?!human"|(?:h(?:u(?:m(?:a(?:n)?)?)?)?)?$)', part) is not None,
                 # The fields that name the sender are written after the text.
                 "sender_known": '"origin":{"kind":"human"' in part or '"userType"' in part,
@@ -1375,6 +1394,22 @@ def _block_key(role: str, b) -> tuple | None:
     if b.get("type") == "thinking" and isinstance(b.get("thinking"), str) and b["thinking"].strip():
         return ("thinking", b["thinking"].strip()[:4000])
     return None
+
+
+def copy_attachments(copies, text: str, blocks=None) -> dict:
+    """The notes for what a prompt's copy holds besides its text (an image,
+    a document), and whether they come before the text: for a prompt whose
+    text is put back from that copy."""
+    want = text.strip()
+    for found in ([blocks] if blocks is not None else [b for role, b in copies if role == "user"]):
+        if not isinstance(found, list):
+            continue
+        at = next((n for n, b in enumerate(found) if isinstance(b, dict) and b.get("type") == "text" and as_str(b.get("text")).strip() == want), None)
+        if at is None:
+            continue
+        notes = [(n, note) for n, b in enumerate(found) if (note := attachment_note(b))]
+        return {"_attached": [note for _, note in notes], "_attached_first": bool(notes) and notes[0][0] < at} if notes else {}
+    return {}
 
 
 def _message_keys(role: str, blocks) -> set:
@@ -1812,6 +1847,8 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                     if len(whole) == 1 and not any(k[0] == r["kind"] and k[1].startswith(start) for k in whole_texts):
                         text = whole.pop()
                         r.update(text=text, complete=True, _from_copy=True)
+                        if r["kind"] == "user" and not r.get("_attached"):
+                            r.update(copy_attachments(copies, text))
                         keys_of[id(r)].add((r["kind"], text[:4000]))
         present |= keys_of[id(r)]
         att = r.get("attachment") if isinstance(r.get("attachment"), dict) else {}
@@ -2113,6 +2150,8 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                     pinned = not partial and k == lo + 1 and hi == lo + 2  # (the only copy between its neighbours)
                     if not damaged.get("complete") and (partial or pinned):
                         damaged.update(text=text.strip(), complete=True, _from_copy=True)  # (the rest, from its copy)
+                        if role == "user" and not damaged.get("_attached"):
+                            damaged.update(copy_attachments(copies, text, copies[k][1]))
                 break
         own = None  # (the damaged orphan's own copy: the gap ends there)
         if orphan.get("type") == "corrupt" and hi is not None and lo is not None and as_str(orphan.get("text")).strip():
@@ -2135,6 +2174,8 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                     spare[own] -= 1
                 if not orphan.get("complete"):
                     orphan.update(text=as_str(b.get("text")).strip(), complete=True, _from_copy=True)
+                    if role == "user" and not orphan.get("_attached"):
+                        orphan.update(copy_attachments(copies, as_str(b.get("text")), blocks))
                 hi = k
                 break
         if hi is not None and lo is not None and lo <= hi:
@@ -2308,7 +2349,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                         added.append({**base, "uuid": uid, "parentUuid": parent, "type": "user", "isMeta": meta, "message": {"role": "user", "content": t}})
                     else:
                         added.append({**base, "uuid": uid, "parentUuid": parent, "type": "corrupt", "kind": "user", "text": t, "complete": True, "harness": False, "sender_known": typed, "raw": "",
-                                      **({"_attached": attached} if attached and n == len(texts) - 1 else {})})
+                                      **(({"_attached": attached} | ({"_attached_first": True} if copy_attachments(copies, t, copies[k][1]).get("_attached_first") else {})) if attached and n == len(texts) - 1 else {})})
                     parent = uid
         # Calls and results whose copies were written out of order, outside
         # the gap's range: put back when the copies the file holds on each
@@ -3326,9 +3367,7 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
                 r = {**r, "text": whole, "complete": True, "_from_copy": True}
                 if kind == "user":
                     held = next((blocks for k in between(i) if 0 <= k < len(copies) and copies[k][0] == "user" for blocks in [copies[k][1]] if any(isinstance(b, dict) and as_str(b.get("text")).strip() == whole.strip() for b in blocks)), [])
-                    notes = [n for b in held if (n := attachment_note(b))]
-                    if notes:
-                        r["_attached"] = notes
+                    r.update(copy_attachments(copies, whole, held) if held else {})
         out.append(r)
     # A cut call restored from its copy, its own uuid unread: its result's
     # parent is that uuid, which puts the call back in the chain.
@@ -4372,10 +4411,16 @@ def tool_result_text(block: dict) -> str:
             elif c.get("type") == "tool_reference":
                 parts.append(f"[tool loaded: {one_line(as_str(c.get('tool_name')) or '?', 120)}]")  # (what ToolSearch returns)
             elif c.get("type") in ("document", "file", "audio", "video", "container_upload"):
-                parts.append(attachment_note(c).strip("_") or f"[{c.get('type')}]")
+                parts.append(attachment_note(c).split("\n", 1)[0].strip("_") or f"[{c.get('type')}]")
+                if document_text(c).strip():
+                    parts.append(document_text(c))
             elif c.get("type") == "search_result":
                 parts.append("\n".join(x for x in (as_str(c.get("title")), as_str(c.get("source"))) if x) or "[search result]")
-                parts.extend(as_str(x.get("text")) for x in c.get("content") or [] if isinstance(x, dict) and x.get("type") == "text")
+                inner = c.get("content")
+                if isinstance(inner, str):
+                    parts.append(inner)
+                elif isinstance(inner, list):
+                    parts.extend(as_str(x.get("text")) for x in inner if isinstance(x, dict) and x.get("type") == "text")
             elif c.get("type") and c.get("type") not in ("text", "image"):
                 parts.append(f"[{one_line(as_str(c.get('type')), 40)}]")  # (a kind of content this tool doesn't know: noted, not dropped)
         return "\n".join(parts)
@@ -5182,9 +5227,11 @@ def build_turns(chain: list[dict], opts, subagent: bool = False) -> list[Turn]:
                 if rec.get("_from_gap"):
                     continue  # the harness's own text, from the copies: nothing was lost
             if kind == "user" and rec.get("complete") and (text.strip() or rec.get("_attached")):
+                for note in rec.get("_attached") or () if rec.get("_attached_first") else ():
+                    add("user", note, ts)  # (what its copy has before the text: an image)
                 if text.strip():
                     human(text, ts)
-                for note in rec.get("_attached") or ():
+                for note in rec.get("_attached") or () if not rec.get("_attached_first") else ():
                     add("user", note, ts)  # (what its copy has besides the text: an image)
                 if not rec.get("sender_known") and not rec.get("_at_start") and not text.lstrip().startswith("[Request interrupted"):
                     add("user", unsure, ts)
