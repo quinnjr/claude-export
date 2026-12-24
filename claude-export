@@ -7555,7 +7555,7 @@ DESCRIBED_PASSWORD_WORDS = frozenset(
     "email text error message weak strong long reused rejected accepted".split()
 )
 # (a command reading a password from its input, and what may come before it:
-# `env X=1`, `sudo --user=joseph`; a long one is continued with `\`)
+# `env X=1`, `sudo --user=deploy`; a long one is continued with `\`)
 _WS = r"(?:[ \t]|\\\n)"
 _ARG = r"(?:\\\n|[^\n<|;&])"  # (any character of the same command)
 # (only these options of sudo take a value: `sudo -E pacman -S` runs pacman)
