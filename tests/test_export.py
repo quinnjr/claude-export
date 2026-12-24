@@ -1,6 +1,7 @@
 """End to end: lost or damaged records rebuilt from the copies sent to the
 model, warnings, and where the export may be written."""
 
+import itertools
 import json
 import tempfile
 import unittest
@@ -325,6 +326,8 @@ class Round101(Base):
         for name, mark in (("bom", "\ufeff"), ("two", "\ufeff\ufeff"), ("space", " \ufeff")):
             _, err = self.check(name, [mark + x for x in s.jsonl()], s)
             self.assertNotIn("damaged", err, name)
+        _, err = self.check("end", [x + "\ufeff" for x in s.jsonl()], s)
+        self.assertNotIn("damaged", err)
 
 
 def series(*turns):
@@ -474,6 +477,26 @@ class Round102(Base):
         reparent["message"]["content"][0]["text"] = "reply GOLF"
         self.assert_all("reparent", lines + [json.dumps(reparent, separators=(",", ":"))], s, ("reply GOLF",))
 
+        # (and the session goes on after it, from that copy)
+        s.lines.append(dict(reparent))
+        s.last = reparent["uuid"]
+        s.copy("assistant", [{"type": "text", "text": "done ECHO"}])
+        s.prompt("third prompt HOTEL")
+        s.reply("reply INDIA")
+        self.assert_all("goes_on", s.jsonl(), s, ("reply GOLF", "third prompt HOTEL", "reply INDIA"))
+
+    def test_text_written_again_longer_or_shorter(self):
+        for first, later in (("Hello", "Hello world, full streamed answer"), ("Hello there, the full answer", "Hel")):
+            s = series(("PROMPT_A hi", first))
+            lines = s.jsonl()
+            again = json.loads(lines[-1])
+            again["message"]["content"][0]["text"] = later
+            out, _, _ = self.run_tool(s.write(self.dir / first[:5], lines + [json.dumps(again, separators=(",", ":"))]))
+            body = out[out.find("## Turn 1 "):]
+            longer = max(first, later, key=len)
+            self.assertIn(longer, body)
+            self.assertEqual(body.count(min(first, later, key=len)), 1, (first, later))
+
     def test_search_result_in_prompt(self):
         s = series(("PROMPT_A hi", "REPLY_A hello"))
         s.prompt([{"type": "search_result", "source": "https://example.com/doc", "title": "SR_TITLE", "content": [{"type": "text", "text": "SR_INNER one"}]}, {"type": "text", "text": "PROMPT_B with it"}])
@@ -552,3 +575,172 @@ class Output(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def ordered(body: str, words) -> bool:
+    """Whether each word is found after the one before it."""
+    at = 0
+    for w in words:
+        found = body.find(w, at)
+        if found < 0:
+            return False
+        at = found + len(w)
+    return True
+
+
+def turns(pairs, reply_first: bool) -> Session:
+    """A session of prompts and replies, each reply copied before the next
+    prompt is (reply_first) or after it."""
+    s = Session()
+    last = None
+    for prompt, reply in pairs:
+        if reply_first and last is not None:
+            s.copy("assistant", [{"type": "text", "text": last}])
+        s.prompt(prompt)
+        if not reply_first and last is not None:
+            s.copy("assistant", [{"type": "text", "text": last}])
+        s.reply(reply)
+        last = reply
+    return s
+
+
+def nth_record(lines, text, n=0):
+    return [i for i, x in enumerate(lines) if '"uuid"' in x and json.dumps(text)[1:-1] in x][n]
+
+
+class Round103(Base):
+    WORDS = ["first prompt ALPHA", "reply BRAVO about the linker", "second prompt CHARLIE", "file DELTA", "done ECHO", "third prompt FOXTROT", "final GOLF"]
+
+    def base(self):
+        s = Session()
+        s.prompt("first prompt ALPHA, please explain the build failure in detail")
+        s.reply("reply BRAVO about the linker: the linker is missing a library path")
+        s.prompt("second prompt CHARLIE about the next step to take here")
+        s.copy("assistant", [{"type": "text", "text": "reply BRAVO about the linker: the linker is missing a library path"}])
+        s.call("t1", "Bash", {"command": "ls"})
+        s.result("t1", "file DELTA")
+        s.reply("done ECHO")
+        s.prompt("third prompt FOXTROT")
+        s.copy("assistant", [{"type": "text", "text": "done ECHO"}])
+        s.reply("final GOLF")
+        return s
+
+    def body_of(self, s, name, lines, *args):
+        out, _, code = self.run_tool(s.write(self.dir / name, lines), "--tools", "full", *args)
+        self.assertEqual(code, 0, name)
+        return out[out.find("## Turn 1 "):]
+
+    def assert_whole(self, body, name, words=None):
+        words = words or self.WORDS
+        self.assertTrue(ordered(body, words), (name, [body.find(w) for w in words]))
+        self.assertEqual([w for w in words if body.count(w) != 1], [], name)
+
+    def test_cut_record_written_again_in_full_later(self):
+        s = self.base()
+        lines = s.jsonl()
+        for k in [i for i, x in enumerate(lines) if '"uuid"' in x]:
+            line = lines[k]
+            for cut in ("timestamp", "message", "uuid"):
+                at = line.index(f'"{cut}"') + (5 if cut != "uuid" else 0)
+                for where in ("end", "after_next") if k + 1 < len(lines) else ("end",):
+                    damaged = lines[:k] + [line[:at]] + lines[k + 1 :] + [line] if where == "end" else lines[:k] + [line[:at], lines[k + 1], line] + lines[k + 2 :]
+                    self.assert_whole(self.body_of(s, f"again-{k}-{cut}-{where}", damaged), (k, cut, where))
+
+    def test_cut_copy_of_whole_record_written_later(self):
+        s = self.base()
+        lines = s.jsonl()
+        for k in [i for i, x in enumerate(lines) if '"uuid"' in x]:
+            line = lines[k]
+            middle = (line.index('"content"') + line.index('"uuid"')) // 2
+            self.assert_whole(self.body_of(s, f"copy-{k}", lines + [line[:middle]]), k)
+
+    def test_repeated_reply_with_a_lost_prompt(self):
+        pairs = [("PROMPT_A hello there", "Done."), ("PROMPT_B again", "Done."), ("PROMPT_C more", "Done."), ("PROMPT_D ok", "REPLY_D fin"), ("PROMPT_E x", "REPLY_E y")]
+        words = [w for p in pairs for w in p]
+        for reply_first in (False, True):
+            s = turns(pairs, reply_first)
+            lines = s.jsonl()
+            for drop in ((nth_record(lines, "PROMPT_B again"),), (nth_record(lines, "Done.", 0), nth_record(lines, "REPLY_D fin"))):
+                body = self.body_of(s, f"done-{reply_first}-{drop}", [x for i, x in enumerate(lines) if i not in drop])
+                self.assertTrue(ordered(body, words), (reply_first, drop))
+                self.assertNotIn("hold nothing more", body, (reply_first, drop))
+
+    def test_repeated_prompts_with_two_lost(self):
+        for pairs in (
+            [("PROMPT_A hello there", "REPLY_A hi"), ("continue", "REPLY_B part two"), ("continue", "REPLY_C part three"), ("continue", "REPLY_E four"), ("PROMPT_D ok", "REPLY_D done")],
+            [("PROMPT_A hello there", "REPLY_A hi"), ("continue", "REPLY_B part two"), ("continue", "REPLY_C part three"), ("PROMPT_D ok", "REPLY_D done"), ("PROMPT_E ok", "REPLY_E end")],
+        ):
+            words = [w for p in pairs for w in p]
+            for reply_first in (False, True):
+                s = turns(pairs, reply_first)
+                lines = s.jsonl()
+                # (the repeated prompts, and the records around the last of them)
+                records = [i for i, x in enumerate(lines) if '"uuid"' in x and ('"content":"continue"' in x or "PROMPT_D" in x or "PROMPT_E" in x or "REPLY_E" in x or "REPLY_C" in x)]
+                records = [i for i in records if i != max(j for j, x in enumerate(lines) if '"uuid"' in x)]  # (the last reply is never copied)
+                for drop in itertools.combinations(records, 2):
+                    body = self.body_of(s, f"cont-{reply_first}-{drop}", [x for i, x in enumerate(lines) if i not in drop])
+                    self.assertTrue(ordered(body, words), (pairs[-1], reply_first, drop))
+                    self.assertNotIn("hold nothing more", body, (pairs[-1], reply_first, drop))
+
+    def test_two_replies_lost_in_a_row(self):
+        pairs = [("PA one", "RA one"), ("PB two", "RB two"), ("PC three", "RC three"), ("PD four", "RD four"), ("PE five", "RE five")]
+        words = [w for p in pairs for w in p]
+        for reply_first in (False, True):
+            s = turns(pairs, reply_first)
+            lines = s.jsonl()
+            for a, b in (("RA one", "RB two"), ("RB two", "RC three"), ("RC three", "RD four")):
+                drop = (nth_record(lines, a), nth_record(lines, b))
+                body = self.body_of(s, f"two-{reply_first}-{a[:2]}", [x for i, x in enumerate(lines) if i not in drop])
+                self.assertTrue(ordered(body, words), (reply_first, a, b))
+                self.assertNotIn("hold nothing more", body, (reply_first, a, b))
+
+    def test_merged_copy_with_two_lost(self):
+        words = ["PROMPT_A", "REPLY_A", "PROMPT_B", "Deploying.", "make deploy", "REJECTED_X", "[Request interrupted by user]", "go on now", "[Request interrupted by user]", "go on now", "REPLY_C", "PROMPT_D"]
+        for reply_first in (False, True):
+            s = Session()
+            s.prompt("PROMPT_A hello there")
+            s.reply("REPLY_A hi")
+            if reply_first:
+                s.copy("assistant", [{"type": "text", "text": "REPLY_A hi"}])
+            s.prompt("PROMPT_B deploy")
+            if not reply_first:
+                s.copy("assistant", [{"type": "text", "text": "REPLY_A hi"}])
+            call = s.call("t1", "Bash", {"command": "make deploy"}, "Deploying.")
+            res = s.result("t1", "REJECTED_X The user doesn't want to proceed with this tool use.", err=True)
+            s.interrupt()
+            s._rec("user", {"role": "user", "content": "go on now"})
+            s.interrupt()
+            s._rec("user", {"role": "user", "content": "go on now"})
+            s.copy("assistant", call)
+            intr = {"type": "text", "text": "[Request interrupted by user]"}
+            s.copy("user", [res, intr, {"type": "text", "text": "go on now"}, intr, {"type": "text", "text": "go on now"}])
+            s.reply("REPLY_C going")
+            if reply_first:
+                s.copy("assistant", [{"type": "text", "text": "REPLY_C going"}])
+            s.prompt("PROMPT_D ok")
+            if not reply_first:
+                s.copy("assistant", [{"type": "text", "text": "REPLY_C going"}])
+            s.reply("REPLY_D done")
+            lines = s.jsonl()
+            # (the call, its result, what was typed after it, and the reply)
+            records = [i for i, x in enumerate(lines) if '"uuid"' in x and ("tool_" in x or "go on now" in x or "interrupted" in x or "REPLY_C" in x)]
+            for drop in itertools.combinations(records, 2):
+                body = self.body_of(s, f"merged-{reply_first}-{drop}", [x for i, x in enumerate(lines) if i not in drop])
+                self.assertTrue(ordered(body, words), (reply_first, drop))
+                self.assertEqual(body.count("go on now"), 2, (reply_first, drop))
+                self.assertNotIn("hold nothing more", body, (reply_first, drop))
+
+    def test_search_result_in_lost_or_cut_prompt(self):
+        search = {"type": "search_result", "source": "https://example.com/doc", "title": "SR_TITLE", "content": [{"type": "text", "text": "SR_INNER one"}]}
+        s = series(("PROMPT_A hi", "REPLY_A hello"))
+        s.prompt([search, {"type": "text", "text": "PROMPT_B read it please"}])
+        s.copy("assistant", [{"type": "text", "text": "REPLY_A hello"}])
+        s.reply("REPLY_B read")
+        s.prompt("PROMPT_C next")
+        s.copy("assistant", [{"type": "text", "text": "REPLY_B read"}])
+        s.reply("REPLY_C end")
+        lines = s.jsonl()
+        k = nth_record(lines, "PROMPT_B read it please")
+        for name, damaged in (("lost", lines[:k] + lines[k + 1 :]), ("cut", lines[:k] + [lines[k][: lines[k].index('"uuid"')]] + lines[k + 1 :])):
+            body = self.body_of(s, f"search-{name}", damaged)
+            self.assertTrue(ordered(body, ["SR_TITLE", "SR_INNER one", "PROMPT_B read it please", "REPLY_B read"]), name)

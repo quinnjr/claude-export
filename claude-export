@@ -21,6 +21,7 @@ import argparse
 import html
 import base64
 import bisect
+import collections
 import errno
 import functools
 import hashlib
@@ -205,7 +206,7 @@ def summarize_session(profile: str, path: Path) -> SessionInfo:
     given = ""
     with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
         for i, line in enumerate(fh):
-            line = line.lstrip(" \t\ufeff") if "\ufeff" in line[:8] else line  # (byte-order marks: no part of the record)
+            line = line.strip(" \t\r\n\ufeff") if "\ufeff" in line[:8] or "\ufeff" in line[-8:] else line  # (byte-order marks: no part of the record)
             if i >= HEAD_LINES:
                 break
             if '"cwd"' not in line and '-title"' not in line and '"summary"' not in line:
@@ -443,13 +444,23 @@ def merged_message(first, later):
     if not theirs:
         return {**later, "content": first.get("content")} if mine else later
     size = lambda b: len(json.dumps(b, ensure_ascii=False))
-    out, seen = [], set()
+    key_of = lambda m, b: _block_key(m.get("role") or "", b) or json.dumps(b, sort_keys=True)
+    said = lambda b: as_str(b.get("text") if b.get("type") == "text" else b.get("thinking") if b.get("type") == "thinking" else None).strip()
+
+    def same(b, x) -> bool:
+        if key_of(first, b) == key_of(later, x):
+            return True
+        # (a text written again longer or cut shorter: one message)
+        a_, b_ = said(b), said(x)
+        return b.get("type") == x.get("type") and bool(a_) and bool(b_) and (a_.startswith(b_) or b_.startswith(a_))
+
+    out, matched = [], set()
     for b in mine:
-        key = _block_key(first.get("role") or "", b) or json.dumps(b, sort_keys=True)
-        other = next((x for x in theirs if (_block_key(later.get("role") or "", x) or json.dumps(x, sort_keys=True)) == key), None)
+        other = next((x for x in theirs if id(x) not in matched and same(b, x)), None)
+        if other is not None:
+            matched.add(id(other))
         out.append(other if other is not None and size(other) > size(b) else b)
-        seen.add(key)
-    out += [x for x in theirs if (_block_key(later.get("role") or "", x) or json.dumps(x, sort_keys=True)) not in seen]
+    out += [x for x in theirs if id(x) not in matched]
     return {**later, "content": out}
 
 
@@ -477,6 +488,13 @@ def json_depth(text: str, at: int) -> int:
 def attachment_note(block) -> str:
     """A placeholder for something attached to a prompt that isn't text."""
     kind = block.get("type") if isinstance(block, dict) else None
+    if kind == "search_result":
+        # (a search's result given with the prompt: its title, source and text)
+        head = " · ".join(one_line(x, 200) for x in (as_str(block.get("title")), as_str(block.get("source"))) if x.strip())
+        inner = block.get("content")
+        body = inner if isinstance(inner, str) else "\n".join(as_str(x.get("text")) for x in inner if isinstance(x, dict) and x.get("type") == "text") if isinstance(inner, list) else ""
+        note = f"_[search result{': ' + head if head else ''}]_"
+        return note + "\n\n" + fence(body) if body.strip() else note
     if kind not in ("image", "document", "file", "audio", "video", "container_upload"):
         return ""
     source = block.get("source") if isinstance(block.get("source"), dict) else {}
@@ -1087,6 +1105,7 @@ def damaged_records(line: str, number: int) -> list[dict]:
             "parentUuid": parent.group(1) if parent else ("damaged" if RECORD_START + ":null" not in part else None),
             "isSidechain": '"isSidechain":true' in part,
             "timestamp": when.group(1) if when else "",
+            "_part": part[:4000],  # (as written: to tell a cut copy of a record the file holds whole)
         }
         recovered = recovered_record(part, {**base, "_recovered": True})
         if recovered:
@@ -1240,7 +1259,7 @@ def _lost_batch_calls(path: Path, records: list[dict], batches: list[list[str]])
     results: dict[str, dict] = {}
     with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
         for line in fh:
-            line = line.lstrip(" \t\ufeff") if "\ufeff" in line[:8] else line  # (byte-order marks: no part of the record)
+            line = line.strip(" \t\r\n\ufeff") if "\ufeff" in line[:8] or "\ufeff" in line[-8:] else line  # (byte-order marks: no part of the record)
             if line.startswith(BLOB_START) and '"tool_result"' in line and any(c in line for c in lost):
                 msg = (_loads(line) or {}).get("message")
                 for b in msg["content"] if isinstance(msg, dict) and isinstance(msg.get("content"), list) else ():
@@ -1291,10 +1310,11 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
     records = []
     batches: list[list[str]] = []  # (the calls of each message the copies hold with several)
     first_at: dict[str, dict] = {}  # (each record as first written, by uuid)
+    renamed: dict[str, str] = {}  # (a uuid written again elsewhere: the name its later copy goes by)
     written: dict[str, bytes] = {}  # (a digest of each record's line, by uuid: the same record written again adds nothing)
     with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
         for number, line in enumerate(fh):
-            line = line.lstrip(" \t\ufeff") if "\ufeff" in line[:8] else line  # (byte-order marks: no part of the record)
+            line = line.strip(" \t\r\n\ufeff") if "\ufeff" in line[:8] or "\ufeff" in line[-8:] else line  # (byte-order marks: no part of the record)
             if line.startswith(BLOB_START) and '"role":"assistant"' in line[:400] and line.count('"type":"tool_use"') > 1:
                 batches.append(re.findall(r'"type":"tool_use","id":"([\w-]{1,80})"', line))
             glued = line.find(BLOB_START, 1, 40) if line.startswith("{") else -1
@@ -1330,6 +1350,8 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
             if not line.strip("\0 \t"):
                 continue  # (zeros left by a crash: no record)
             d = _loads(line)
+            if isinstance(d, dict) and d.get("parentUuid") in renamed and renamed[d["parentUuid"]] != d.get("uuid"):
+                d["parentUuid"] = renamed[d["parentUuid"]]
             if isinstance(d, dict) and isinstance(d.get("uuid"), str):
                 digest = hashlib.blake2b(line.encode("utf-8", "surrogatepass"), digest_size=16).digest()
                 if written.get(d["uuid"]) == digest:
@@ -1351,8 +1373,10 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
                 if first is not None:
                     # (written again elsewhere in the conversation, or as
                     # another kind of record: kept apart, so the first still
-                    # links what follows it)
-                    d["uuid"] = f"{d['uuid']}#again-{number}"
+                    # links what came after it; what comes after this copy
+                    # follows this one)
+                    renamed[d["uuid"]] = f"{d['uuid']}#again-{number}"
+                    d["uuid"] = renamed[d["uuid"]]
                 written.setdefault(d["uuid"], digest)
             if isinstance(d, dict):
                 msg = d.get("message")
@@ -1375,8 +1399,24 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
                 records.extend(parts)
                 records.extend(r for r in salvage_line(line) if isinstance(r.get("uuid"), str) and r["uuid"] not in known)
     # A damaged record that was written again in full is not lost.
-    whole = {r.get("uuid") for r in records if r.get("type") != "corrupt" and "_recovered" not in r and isinstance(r.get("uuid"), str)}
-    records = [r for r in records if (r.get("type") != "corrupt" and "_recovered" not in r) or r["uuid"] not in whole]
+    # (when the full copy comes later, it stands where the damaged one was:
+    # the records written between them follow it)
+    whole_at: dict = {}
+    for n, r in enumerate(records):
+        if r.get("type") != "corrupt" and "_recovered" not in r and isinstance(r.get("uuid"), str):
+            whole_at.setdefault(r["uuid"], n)
+    taken: set = set()
+    for n, r in enumerate(records):
+        if r is None or not (r.get("type") == "corrupt" or "_recovered" in r) or r.get("uuid") not in whole_at:
+            continue
+        m = whole_at[r["uuid"]]
+        if m > n and m not in taken and records[m] is not None:
+            taken.add(m)
+            records[n] = {**records[m], "_line": r.get("_line", records[m].get("_line"))}
+            records[m] = None
+        else:
+            records[n] = None
+    records = [r for r in records if r is not None]
     # A record cut before its uuid and written again in full further on: the
     # full one stands where the cut one was. (It is the one when records
     # written between the two name it as their parent.)
@@ -1385,15 +1425,24 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
     for n, r in enumerate(records):
         if isinstance(r.get("parentUuid"), str):
             first_child.setdefault(r["parentUuid"], n)
+    # (cut before its kind or parent was written, or kept in part: then the
+    # records between, naming it as their parent, are what say it is the one)
     for n, r in enumerate(records):
-        if r is None or r.get("type") != "corrupt" or not as_str(r.get("uuid")).startswith("damaged-") or r.get("kind") not in ("user", "assistant") or not isinstance(r.get("parentUuid"), str):
+        if r is None or not as_str(r.get("uuid")).startswith("damaged-") or not (r.get("type") == "corrupt" or "_recovered" in r):
             continue
-        start = as_str(r.get("text")).strip()
+        kind = r.get("kind") if r.get("type") == "corrupt" else r.get("type")
+        start = as_str(r.get("text")).strip() if r.get("type") == "corrupt" and kind in ("user", "assistant") else ""
+        kind = {"call": "assistant", "result": "user"}.get(kind, kind)  # (a call's or a result's record)
+        if kind not in ("user", "assistant", "", None):
+            continue
+        parent = r.get("parentUuid") if isinstance(r.get("parentUuid"), str) else None
         for m in range(n + 1, min(len(records), n + 20_000)):
             c = records[m]
-            if c is None or id(c) in moved or c.get("type") != r["kind"] or c.get("parentUuid") != r["parentUuid"] or bool(c.get("isSidechain")) != bool(r.get("isSidechain")):
+            if c is None or id(c) in moved or c.get("type") not in ((kind,) if kind else ("user", "assistant")) or bool(c.get("isSidechain")) != bool(r.get("isSidechain")):
                 continue
-            said = [k[1] for k in _message_keys(r["kind"], (c.get("message") or {}).get("content")) if k[0] == r["kind"]]
+            if parent is not None and c.get("parentUuid") != parent:
+                continue
+            said = [k[1] for k in _message_keys(c["type"], (c.get("message") or {}).get("content")) if k[0] == c["type"]]
             if (start and not any(x.startswith(start[:4000]) for x in said)) or not n < first_child.get(c.get("uuid"), -1) < m:
                 continue
             moved.add(id(c))
@@ -1401,6 +1450,30 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
             records[m] = None
             break
     records = [r for r in records if r is not None]
+    # A cut copy of a record the file holds whole, written again after it,
+    # adds nothing (and is not where the conversation ends).
+    by_parent: dict = {}
+    for r in records:
+        if (r.get("parentUuid") is None or isinstance(r.get("parentUuid"), str)) and r.get("type") != "corrupt" and "_recovered" not in r and isinstance(r.get("_line"), int):
+            by_parent.setdefault(r.get("parentUuid"), []).append(r["_line"])
+    cut_copies = {
+        id(r): [n for n in by_parent.get(r.get("parentUuid"), ()) if n < r["_line"]]
+        for r in records
+        if (r.get("type") == "corrupt" or "_recovered" in r) and as_str(r.get("uuid")).startswith("damaged-")
+        and (isinstance(r.get("parentUuid"), str) or (r.get("parentUuid") is None and as_str(r.get("_part")).startswith(RECORD_START + ":null")))
+        and len(as_str(r.get("_part")).strip()) >= 40 and isinstance(r.get("_line"), int)
+    }
+    wanted = {n for ns in cut_copies.values() for n in ns}
+    if wanted:
+        said_on: dict = {}
+        try:
+            with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
+                for number, line in enumerate(fh):
+                    if number in wanted:
+                        said_on[number] = line
+        except OSError:
+            said_on = {}
+        records = [r for r in records if not any(as_str(r.get("_part")).strip() in said_on.get(n, "") for n in cut_copies.get(id(r), ()))]
     # Links must be strings (a malformed record could hold a list or a dict).
     records = [r for r in records if isinstance(r.get("uuid"), str)]
     records = _lost_batch_calls(path, records, batches)
@@ -1628,7 +1701,7 @@ def loss_is_certain(cut: dict, r: dict, records: list[dict]) -> bool:
     return goes_on and (thinking or (cut.get("type") != "assistant" and (only_results(cut) or cut.get("kind") == "result" or is_cut_result(cut, records))))
 
 
-def gap_edges(records: list[dict], i: int, keys, pos: dict, start: int | None = None) -> tuple[int | None, int | None]:
+def gap_edges(records: list[dict], i: int, keys, pos: dict, start: int | None = None, id_pos: list | None = None) -> tuple[int | None, int | None]:
     """The copies of the known messages around records[i] (start: the first
     record after the gap; records[i] by default): the last copy before and
     the first copy after. A text can be sent many times (`continue`): it is
@@ -1637,9 +1710,14 @@ def gap_edges(records: list[dict], i: int, keys, pos: dict, start: int | None = 
     lo = hi = None
     # (copies of calls and results the file holds on the far side of the gap:
     # a text's sending is not placed past one of them)
+    # (id_pos: those positions for each record, worked out once by the caller)
     ids_of = lambda rs: {k for r in rs for k in keys(r) if k[0] in ("call", "result")}
-    after_pos = sorted(p for k in ids_of(records[start:]) for p in pos[k])
-    before_pos = sorted(p for k in ids_of(records[:i]) for p in pos[k])
+    if id_pos is not None:
+        after_pos = sorted(p for ps in id_pos[start:] for p in ps)
+        before_pos = sorted(p for ps in id_pos[:i] for p in ps)
+    else:
+        after_pos = sorted(p for k in ids_of(records[start:]) for p in pos[k])
+        before_pos = sorted(p for k in ids_of(records[:i]) for p in pos[k])
     clear = lambda ps, a, b: bisect.bisect_right(ps, a) >= bisect.bisect_left(ps, b)  # (none strictly between)
     texts: list = []
     said: list = []  # (the messages before the gap that hold text, nearest first)
@@ -2017,6 +2095,63 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
     gap_lines = sorted(records[o]["_line"] for o in _gap_orphans(records) if isinstance(records[o].get("_line"), int)) if copy_lines else []
     placed: dict = {}  # (key: the copies put back)
     claimed: dict = {}  # (key: the first copy of each record that holds it)
+    aligned: dict = {}  # (each merged copy's line: the record each of its parts is a copy of)
+    copies_on = collections.Counter(copy_lines.get(id(blocks), -1) for _, blocks in copies) if copy_lines else {}
+
+    def align(sent_line: int) -> dict:
+        """The parts of the merged copy written at sent_line matched in
+        order to the records the file holds that were sent in it (those
+        after the last message of Claude's before the copy): record index
+        -> copy. What is left over is what was lost, each between the
+        records matched either side of it, where the file lost records."""
+        if sent_line in aligned:
+            return aligned[sent_line]
+        parts = [k for k in range(len(copies)) if copy_lines.get(id(copies[k][1])) == sent_line]
+        part_keys = [set(_message_keys(*copies[k])) for k in parts]
+        every = set().union(*part_keys) if part_keys else set()
+        last = max((n for n, r in enumerate(records) if main(r) and isinstance(r.get("_line"), int) and r["_line"] < sent_line), default=-1)
+        opened = -1
+        for n in range(last, -1, -1):
+            r = records[n]
+            if main(r) and isinstance(r.get("_line"), int) and (r.get("type") == "assistant" or (r.get("type") == "corrupt" and r.get("kind") in ("assistant", "call", "thinking"))):
+                opened = n
+                break
+        sent = [n for n in range(opened + 1, last + 1) if main(records[n]) and isinstance(records[n].get("_line"), int) and set(keys_of[id(records[n])]) & every]
+        lost_before = lambda n: any((records[sent[sent.index(n) - 1]]["_line"] if sent.index(n) else (records[opened]["_line"] if opened >= 0 else -1)) < g <= records[n]["_line"] for g in gap_lines)
+
+        # (records lost after the last one sent in it, before what follows the copy)
+        # (the gap before the reply to it: one before a later prompt can be
+        # of the reply alone)
+        reply = next((r for r in records[last + 1 :] if main(r) and isinstance(r.get("_line"), int)), None)
+        after_copy = reply["_line"] if reply is not None else 1 << 62
+        answers = reply is None or reply.get("type") == "assistant" or (reply.get("type") == "corrupt" and reply.get("kind") in ("assistant", "call", "thinking"))
+        lost_after = bool(sent) and answers and any(records[sent[-1]]["_line"] < g <= after_copy for g in gap_lines)
+        # (each block of the parts in order, by what it says: a part can hold
+        # several messages, an interruption and the prompt after it)
+        units = [(k, key) for k in parts for b in copies[k][1] if isinstance(b, dict) and (key := _block_key(copies[k][0], b)) is not None]
+
+        @functools.lru_cache(maxsize=None)
+        def best(i: int, j: int) -> tuple:
+            """(matched, misplaced, pairs) for records i.. against the blocks
+            after block j: the most matched, then the fewest blocks left over
+            where nothing was lost."""
+            if i == len(sent):
+                # (blocks left over where nothing was lost, or none where something was)
+                return (0, 1 if (j < len(units) - 1) != lost_after else 0, ())
+            mine = set(keys_of[id(records[sent[i]])])
+            skip = best(i + 1, j)
+            options = [(skip[0], skip[1] + 1, skip[2])]  # (a record not in this copy)
+            for q in range(j + 1, len(units)):
+                if units[q][1] in mine:
+                    rest = best(i + 1, q)
+                    misplaced = 1 if (q > j + 1) != lost_before(sent[i]) else 0
+                    options.append((rest[0] + 1, rest[1] + misplaced, ((sent[i], units[q][0]),) + rest[2]))
+            return max(options, key=lambda o: (o[0], -o[1]))
+        found = dict(best(0, -1)[2]) if len(sent) * len(units) <= 4000 else {}
+        best.cache_clear()
+        aligned[sent_line] = found
+        return found
+
     if copy_lines:
         for key, at_ in text_at.items():
             if len(key[1]) > 200 or key not in pos or (len(at_) < 2 and len(pos[key]) < 2 and copy_lines.get(id(copies[pos[key][0]][1]), -1) > records[at_[0]].get("_line", -1)):
@@ -2028,17 +2163,25 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
             own = [[k for k in pos[key] if line < copy_lines.get(id(copies[k][1]), -1) < until] for line, until in zip(lines_, [*lines_[1:], 1 << 62])]
             if key[0] == "user":
                 for j in range(len(own) - 1, -1, -1):
-                    # (parts of one merged copy: told apart by what was said around them)
-                    group = [k for k in own[j] if copy_lines.get(id(copies[k][1])) == copy_lines.get(id(copies[own[j][0]][1]))]
+                    # (parts of one merged copy: the records it was sent with
+                    # matched to them in order)
+                    me = records[at_[j]]["_line"]
+                    merged = min((line for k in pos[key] if (line := copy_lines.get(id(copies[k][1]), -1)) > me and copies_on.get(line, 0) > 1), default=None)
+                    if merged is not None and (mine := align(merged).get(at_[j])) is not None and mine in pos[key]:
+                        own[j] = [mine, *[k for k in own[j] if copy_lines.get(id(copies[k][1])) != merged]]
+                        for o in range(j):
+                            own[o] = [k for k in own[o] if k != mine]
+                        continue
+                    # (else told apart by what was said around them)
+                    group = [k for k in own[j] if copy_lines.get(id(copies[k][1])) == copy_lines.get(id(copies[own[j][0]][1]))] if own[j] else []
                     if len(group) < 2:
                         continue
                     # (counted: the records that say it in that request, where
                     # none was lost on one side of this one)
                     sent_line = copy_lines.get(id(copies[group[0]][1]), -1)
-                    me = records[at_[j]]["_line"]
                     opened = next((records[n]["_line"] for n in range(at_[j] - 1, -1, -1) if main(records[n]) and isinstance(records[n].get("_line"), int)
                                    and (records[n].get("type") == "assistant" or (records[n].get("type") == "corrupt" and records[n].get("kind") in ("assistant", "call", "thinking")))), -1)
-                    peers = [records[n]["_line"] for n in at_ if opened < records[n]["_line"] < sent_line]
+                    peers = lines_[bisect.bisect_right(lines_, opened) : bisect.bisect_left(lines_, sent_line)]
                     if me in peers:
                         b = peers.index(me)
                         a = len(peers) - 1 - b
@@ -2078,17 +2221,23 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
             r.get("type") == "corrupt" and r.get("kind") in ("user", "", None) and isinstance(r.get("_line"), int) and r["_line"] < at
             and bisect.bisect_right(sent, r["_line"]) == bisect.bisect_left(sent, at) for r in records
         )
+    placed_cache: dict = {}
+    summary_copies = [k for k, c in enumerate(copies) if _is_summary(*c)]  # (the copies of compactions' summaries)
+
     def placed_keys(r: dict) -> list:
-        return [x for k in keys_of[id(r)] if k in pos and (x := own_at.get((id(r), k), k)) is not None]
+        found = placed_cache.get(id(r))
+        if found is None:
+            found = placed_cache[id(r)] = [x for k in keys_of[id(r)] if k in pos and (x := own_at.get((id(r), k), k)) is not None]
+        return found
     def unheld_summary(i: int) -> int | None:
         """The summary's copy written in or right after the gap before records[i],
         only the next prompt between, whose record the file doesn't hold."""
         here = next((r["_line"] for r in reversed(records[max(0, i - 10) : i]) if isinstance(r.get("_line"), int) and r["_line"] >= 0), None)
         if here is None or not copy_lines:
             return None
-        for k in range(len(copies) - 1, -1, -1):
+        for k in reversed(summary_copies):
             line = copy_lines.get(id(copies[k][1]), -1)
-            if not _is_summary(*copies[k]) or line <= here or any(x[1] in own_summaries for x in _message_keys(*copies[k])):
+            if line <= here or any(x[1] in own_summaries for x in _message_keys(*copies[k])):
                 continue
             between = []
             for r in records[i : i + 60]:
@@ -2102,6 +2251,10 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
     own_summaries = {x[1] for r in records if r.get("isCompactSummary") and isinstance(r.get("message"), dict) for x in _message_keys("user", r["message"].get("content"))} | {
         as_str(r.get("text")).strip()[:4000] for r in records if r.get("isCompactSummary") and r.get("type") == "corrupt" and r.get("complete")
     }
+    # (worked out once for every gap: each record's calls' and results'
+    # copies, and each copy's calls and results)
+    id_pos = [[p for k in placed_keys(r) if k[0] in ("call", "result") for p in pos[k]] if main(r) and id(r) not in never_sent else [] for r in records]
+    copy_ids = [[key for key in (_block_key(role, b) for b in blocks if isinstance(b, dict)) if key and key[0] in ("call", "result")] for role, blocks in copies]
     for i in orphans:
         orphan = records[i]
         # (the rebuilt part follows the last record before the gap, of any
@@ -2118,7 +2271,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
         # (around a compaction the summary is sent first, then the messages it
         # kept, so the summary's copy says nothing of the gap's place)
         compacted = before_compaction(records, i)
-        lo, hi = gap_edges(records, i, lambda r: placed_keys(r) if main(r) and id(r) not in never_sent and not (compacted and r.get("isCompactSummary")) else [], pos)
+        lo, hi = gap_edges(records, i, lambda r: placed_keys(r) if main(r) and id(r) not in never_sent and not (compacted and r.get("isCompactSummary")) else [], pos, id_pos=id_pos)
         above = next((r for r in reversed(records[max(0, i - 20) : i]) if r.get("type") in ("user", "assistant", "corrupt") or _is_boundary(r)), None)
         if lo is not None and hi is not None and above is not None and _is_boundary(above):
             # (a compaction's summary lost: it is copied before the messages kept)
@@ -2456,7 +2609,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
         for k, (role, blocks) in enumerate(copies):
             if lo is not None and hi is not None and lo <= k <= hi:
                 continue
-            ids = [key for key in (_block_key(role, b) for b in blocks if isinstance(b, dict)) if key and key[0] in ("call", "result")]
+            ids = copy_ids[k]
             if not ids or any(key in present or key in file_ids for key in ids) or any(id(b) in used for b in blocks):
                 continue
             back = next((m for c in range(k - 1, max(-1, k - 60), -1) if (m := [rec_at[key] for key in _message_keys(*copies[c]) if key in rec_at])), None)
@@ -2833,10 +2986,12 @@ def _said_before(records: list[dict], copies: list, lines: dict[int, int]):
     return lambda n, k: any(-1 < at.get(key, -1) < lines.get(id(copies[k][1]), -1) for key in _message_keys(*copies[n]))
 
 
-def _reply_first(copies: list, lines: dict[int, int], records: list[dict]) -> list:
+def _reply_first(copies: list, lines: dict[int, int], records: list[dict], order: dict | None = None) -> list:
     """Put back in order a reply copied after the next prompt, where that
     prompt's record is lost or cut (the file holds the reply, nothing is
-    missing before it, and it was recorded before the prompt was copied)."""
+    missing before it, and it was recorded before the prompt was copied).
+    order, if given, gets "prompt_first": how the file writes them (None
+    when nothing shows it)."""
     by_uuid = {r.get("uuid"): r for r in records}
     replies: dict = {}
     typed: dict = {}  # (prompts the file holds: the lines of the records that say each)
@@ -2851,6 +3006,26 @@ def _reply_first(copies: list, lines: dict[int, int], records: list[dict]) -> li
         mine |= _queued_keys(r)
         for key in mine:
             typed.setdefault(key, []).append(r.get("_line", -1) if isinstance(r.get("_line"), int) else -1)
+    for found in typed.values():
+        found.sort()
+    reply_lines = {key: sorted(r["_line"] for r in rs if isinstance(r.get("_line"), int) and r["_line"] >= 0) for key, rs in replies.items()}
+    sent_at: dict = {}  # (each prompt: the copies that send it, in order)
+    said_at: dict = {}  # (each of Claude's texts: the copies that hold it, in order)
+    for c, (role, blocks) in enumerate(copies):
+        for key in _message_keys(role, blocks):
+            (sent_at if role == "user" else said_at).setdefault(key, []).append(c)
+
+    def record_of(key, k: int, found: dict, copied: dict) -> int | None:
+        """The line of the record that copy k of this text is a copy of: with
+        a text said again (`Done.`), the last one written between the copy
+        before of the same text and this one; None when none was (it is
+        lost)."""
+        at = found.get(key, [])
+        mine = copied.get(key, [])
+        n = bisect.bisect_left(mine, k)
+        since = lines.get(id(copies[mine[n - 1]][1]), -1) if n else -1
+        before = bisect.bisect_left(at, lines.get(id(copies[k][1]), 1 << 62))
+        return at[before - 1] if before and at[before - 1] > since else None
 
     def held(asked: set, k: int) -> bool:
         """Whether the prompt copied at k is one the file holds: as many
@@ -2859,8 +3034,7 @@ def _reply_first(copies: list, lines: dict[int, int], records: list[dict]) -> li
         written = lines.get(id(copies[k][1]), 1 << 62)
         for x in asked | _inner_keys(asked):
             if x in typed:
-                sent = sum(1 for c in range(k + 1) if copies[c][0] == "user" and x in _message_keys("user", copies[c][1]))
-                if sum(1 for line in typed[x] if line < written) >= sent:
+                if bisect.bisect_left(typed[x], written) >= bisect.bisect_right(sent_at.get(x, []), k):
                     return True
         return False
 
@@ -2872,13 +3046,6 @@ def _reply_first(copies: list, lines: dict[int, int], records: list[dict]) -> li
             if r.get("type") == "user":
                 return True
         return False
-
-    prompts: dict = {}
-    for r in records:
-        msg = r.get("message") if isinstance(r.get("message"), dict) else {}
-        if r.get("type") == "user" and not r.get("isSidechain"):
-            for key in _message_keys("user", msg.get("content")):
-                prompts.setdefault(key, []).append(r)
 
     def pair(k: int):
         (role, blocks), (next_role, reply) = copies[k - 1], copies[k]
@@ -2899,13 +3066,38 @@ def _reply_first(copies: list, lines: dict[int, int], records: list[dict]) -> li
         if found is None:
             continue
         asked, said = found
-        asked_recs = [r for x in asked for r in prompts.get(x, ())]
-        if len(replies.get(said, ())) == 1 and len(asked_recs) == 1:
-            if replies[said][0].get("_line", -1) < asked_recs[0].get("_line", -1):
+        asked_at = [line for x in asked if (line := record_of(x, k - 1, typed, sent_at)) is not None]
+        said_line = record_of(said, k, reply_lines, said_at)
+        if len(asked_at) == 1 and said_line is not None:
+            if said_line < asked_at[0]:
                 after += 1
             else:
                 before += 1
+    if after == before:
+        # (no pair shows it, its records lost: by what stands beside a
+        # reply's copy, the next prompt's copy just before it, or the next
+        # prompt's record just after it)
+        on_line = collections.Counter(lines.get(id(blocks), -1) for _, blocks in copies)
+        copy_role = {lines.get(id(blocks), -1): role for role, blocks in copies if on_line[lines.get(id(blocks), -1)] == 1}
+        prompt_lines = {r["_line"] for r in records if r.get("type") == "user" and not only_results(r) and not r.get("isMeta") and isinstance(r.get("_line"), int)}
+        # (only where the records that would stand between are there: a reply
+        # whose record is lost is copied next to whatever came before it)
+        known_ids = {r.get("uuid") for r in records}
+        prompt_parent = {r["_line"]: r.get("parentUuid") for r in records if r.get("type") == "user" and isinstance(r.get("_line"), int)}
+        for k, (role, blocks) in enumerate(copies):
+            line = lines.get(id(blocks), -1)
+            if role != "assistant" or line < 0 or on_line[line] != 1 or not any(isinstance(b, dict) and b.get("type") == "text" for b in blocks) or any(isinstance(b, dict) and b.get("type") in ("tool_use", "tool_result") for b in blocks):
+                continue
+            said = [x for x in _message_keys(role, blocks) if x[0] == "assistant"]
+            if len(said) != 1 or record_of(said[0], k, reply_lines, said_at) is None:
+                continue
+            if copy_role.get(line - 1) == "user":
+                after += 1
+            elif line + 1 in prompt_lines and prompt_parent.get(line + 1) in known_ids:
+                before += 1
     prompt_first = after > before
+    if order is not None:
+        order["prompt_first"] = prompt_first if after != before else None
 
     out = list(copies)
     for k in range(1, len(out)):
@@ -2913,9 +3105,10 @@ def _reply_first(copies: list, lines: dict[int, int], records: list[dict]) -> li
         if found is None:
             continue
         asked, said = found
-        if held(asked, k - 1) or len(replies.get(said, ())) > 1:
+        if held(asked, k - 1):
             continue
-        r = replies[said][0] if replies.get(said) else None
+        said_line = record_of(said, k, reply_lines, said_at)
+        r = next((x for x in replies.get(said, ()) if x.get("_line") == said_line), None) if said_line is not None else None
         if r is None:
             # (the reply's record is lost too: by how the file writes them)
             if prompt_first:
@@ -3194,7 +3387,7 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
     try:
         with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
             for number, line in enumerate(fh):
-                line = line.lstrip(" \t\ufeff") if "\ufeff" in line[:8] else line  # (byte-order marks: no part of the record)
+                line = line.strip(" \t\r\n\ufeff") if "\ufeff" in line[:8] or "\ufeff" in line[-8:] else line  # (byte-order marks: no part of the record)
                 if not line.startswith(BLOB_START):
                     glued = line.find(BLOB_START, 1)  # (after a record cut off mid-write)
                     if glued < 0:
@@ -3270,7 +3463,8 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
         return any(ks is None or ks & mine for _, ks in told_at[a:b])
     copies = _split_merged(copies, copy_lines)
     _mark_kept(records, copies, copy_lines)
-    copies = _place_replayed(_reply_first(copies, copy_lines, records), copy_lines, said_at, records)
+    order: dict = {}
+    copies = _place_replayed(_reply_first(copies, copy_lines, records, order), copy_lines, said_at, records)
     written = [copy_lines.get(id(blocks), -1) for _, blocks in copies]
     copies = _drop_redumps(copies, lambda i: i > 0 and written[i] > written[i - 1] >= 0 and bisect.bisect_left(said_at, written[i]) > bisect.bisect_right(said_at, written[i - 1]), {
         k for r in records if r.get("type") == "user" and "parentUuid" in r and r["parentUuid"] is None and not r.get("isCompactSummary") and isinstance(r.get("message"), dict)
@@ -3285,15 +3479,22 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
         if r.get("type") == "assistant" and not r.get("isSidechain") and isinstance(r.get("_line"), int):
             for key in _message_keys("assistant", (r.get("message") or {}).get("content")):
                 said_at_lines.setdefault(key, []).append(r["_line"])
+    for found in said_at_lines.values():
+        found.sort()
+    copied_at: dict = {}  # (each of Claude's texts: the copies that hold it, in order)
+    for c, (role, blocks) in enumerate(copies):
+        if role == "assistant":
+            for key in _message_keys("assistant", blocks):
+                copied_at.setdefault(key, []).append(c)
 
     def unheld(k: int) -> bool:
         """Whether copy k says what no record written before it is left to
-        say: a text said again, `Done.`, counted up to here."""
+        say: a text said again, `Done.`, counted up to here. (The copies
+        are counted as they stand before any is moved.)"""
         keys = _message_keys("assistant", copies[k][1])
         written = copy_lines.get(id(copies[k][1]), 1 << 62)
         return bool(keys) and all(
-            sum(1 for c in range(k + 1) if copies[c][0] == "assistant" and key in _message_keys("assistant", copies[c][1]))
-            > sum(1 for line in said_at_lines.get(key, ()) if line < written)
+            bisect.bisect_right(copied_at.get(key, []), k) > bisect.bisect_left(said_at_lines.get(key, []), written)
             for key in keys
         )
     for n, r in enumerate(records):
@@ -3310,6 +3511,14 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
         at = next((k for k, (role, blocks) in enumerate(copies) if mine and role == "user" and mine & _message_keys(role, blocks) and r.get("_line", -1) < copy_lines.get(id(blocks), -1) < answered_at), None)
         if at is None:
             continue
+        before = copies[at - 1] if at > 0 else None
+        if before is not None and copy_lines.get(id(before[1]), -1) == copy_lines.get(id(copies[at][1]), -2):
+            continue  # (part of a merged copy: what came before it is copied with it)
+        if order.get("prompt_first") is False or (
+            order.get("prompt_first") is None and before is not None and before[0] == "assistant"
+            and any(isinstance(b, dict) and b.get("type") == "text" for b in before[1]) and not any(isinstance(b, dict) and b.get("type") == "tool_use" for b in before[1])
+        ):
+            continue  # (this file copies a reply before the next prompt: one after it answers the prompt)
         late = next((
             k for k in range(at + 1, min(len(copies), at + 6))
             if copies[k][0] == "assistant" and copy_lines.get(id(copies[k][1]), 1 << 62) < answered_at
@@ -3317,6 +3526,11 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
         ), None)
         if late is not None:
             copies.insert(at, copies.pop(late))
+            copied_at.clear()
+            for c, (role, blocks) in enumerate(copies):
+                if role == "assistant":
+                    for key in _message_keys("assistant", blocks):
+                        copied_at.setdefault(key, []).append(c)
 
     # Texts that intact records already hold: a copy of one of them is that
     # message, not the damaged one (two messages can open the same way).
@@ -5795,7 +6009,7 @@ def derived_from(session: Path) -> tuple[str, str]:
     try:
         with session.open("r", encoding="utf-8-sig", errors="replace") as fh:
             for line in fh:
-                line = line.lstrip(" \t\ufeff") if "\ufeff" in line[:8] else line  # (byte-order marks: no part of the record)
+                line = line.strip(" \t\r\n\ufeff") if "\ufeff" in line[:8] or "\ufeff" in line[-8:] else line  # (byte-order marks: no part of the record)
                 if line.startswith('{"type":"derived-from"'):
                     link = _loads(line)
                     for e in reversed(link.get("sessions") or []) if isinstance(link, dict) and isinstance(link.get("sessions"), list) else []:
@@ -5825,7 +6039,7 @@ def inherited_until(session: Path, chain: list[dict], links: dict) -> str:
         try:
             with f.open("r", encoding="utf-8-sig", errors="replace") as fh:
                 for line in fh:
-                    line = line.lstrip(" \t\ufeff") if "\ufeff" in line[:8] else line  # (byte-order marks: no part of the record)
+                    line = line.strip(" \t\r\n\ufeff") if "\ufeff" in line[:8] or "\ufeff" in line[-8:] else line  # (byte-order marks: no part of the record)
                     uuids.update(re.findall(r'"uuid":"([\w-]{8,64})"', line))  # (after the message: the whole line)
         except OSError:
             continue
@@ -8254,7 +8468,7 @@ def names_setting(name: str) -> bool:
 # (`PASSWORD = os.environ.get("X", "fallback")`: the default written in the code)
 ENV_FALLBACK_RE = re.compile(
     r"(?P<name>\b[\w.]*(?i:pass(?:word|wd)?|pwd|secret|token|api_?key|private_?key|credentials?)(?i:_?(?:key|value|str|string|base)){0,2})(?!\w)[\"']?[ \t]*(?:(?::[ \t]*\w+[ \t]*)?=|:)[ \t]*"
-    r"(?:os\.)?(?:environ\.get|getenv)\([ \t]*[\"'][^\"'\n]{1,80}[\"'][ \t]*,[ \t]*(?:default[ \t]*=[ \t]*)?(?P<q>[\"'])(?P<value>[^\"'\n]{4,200})(?P=q)"
+    r"(?:(?:os\.)?(?:environ\.get|getenv)|config|Field|env(?:\.\w{1,12})?)\((?:[ \t]*[\"'][^\"'\n]{1,80}[\"'][ \t]*,[ \t]*(?:default[ \t]*=[ \t]*)?|[ \t]*default[ \t]*=[ \t]*)(?P<q>[\"'])(?P<value>[^\"'\n]{4,200})(?P=q)"
 )
 # (`hunter2 is my password`: the value, then what it is)
 MY_PASSWORD_RE = re.compile(
@@ -8264,6 +8478,8 @@ MY_PASSWORD_RE = re.compile(
 )
 # (`ssh user:password@host`: a password in a command's user part, no scheme)
 SSH_USERINFO_RE = re.compile(r"\b(?:ssh|sftp|scp|rsync|ftp|lftp|telnet|sshpass)\b[^\n|;&]{0,80}?[ \t][\w.-]{1,40}:([^\s@/:]{3,128})@[\w.-]+")
+# (`set -x`: `+ printf 'user:%s' PASS`, `+ base64`, then what it printed)
+BASIC_TRACE_RE = re.compile(r"(?m)^\++ (?:echo|printf)\b[^\n]*\n\++ base64\b(?![^\n]*[ \t]-(?:d|-decode|D)\b)[^\n]*\n[ \t]*([A-Za-z0-9+/]{8,400}={0,2})[ \t]*$")
 BASIC_OUTPUT_RE = re.compile(r"(?m)\b(?:echo|printf)\b[^\n|;&]{0,200}\|[ \t]*base64\b(?![^\n|;&]*[ \t]-(?:d|-decode|D)\b)[^\n]*\n[ \t]*([A-Za-z0-9+/]{8,400}={0,2})[ \t]*$")
 BASIC_ENCODED_RE = re.compile(r"\b(?:echo|printf)\b[^\n|;&]{0,200}?[\"']?[\w.@+-]{1,60}:([^\s\"'$`][^\s\"']{3,99})[\"']?[ \t]*\|[ \t]*base64\b(?![^\n|;&]*[ \t]-(?:d|-decode|D)\b)")
 
@@ -8316,7 +8532,7 @@ PASSWORD_ENTRY_RE = re.compile(r"(?m)(^[ \t]*(?:(?:[-*+\u2022]|\d{1,3}[.)])[ \t]
 # 2FA recovery or backup codes: `3f9a2-7c1e4`, `7364 9182`, `84729163`
 RECOVERY_CODE_RE = re.compile(r"(?<![\w-])(?=[0-9a-zA-Z -]{0,22}\d)[0-9a-zA-Z]{4,10}(?:[- ][0-9a-zA-Z]{4,10})?(?![\w-])")
 RECOVERY_CODES_RE = re.compile(
-    r"(?im)((?<![\w-])(?:[a-z]{1,20}[ \t]+)?(?:recovery|backup|2fa|mfa|two[ -]factor)(?:[ \t-]+(?:backup|recovery))?[ \t-]+codes?\b[^:\n]{0,80}?:[ \t]*)"
+    r"(?im)((?<![\w-])(?:[a-z]{1,20}[ \t]+)?(?:recovery|backup|2fa|mfa|two[ -]factor)(?:[ \t-]+(?:backup|recovery))?[ \t-]+codes?\b(?:[^:\n]{0,80}?:|[ \t]*(?=\n))[ \t]*)"
     r"((?:[ \t]*(?=[0-9a-zA-Z-]{0,21}\d)[0-9a-zA-Z]{4,10}(?:-[0-9a-zA-Z]{4,10})?(?:(?:[ \t]*[,;][ \t]*|[ \t]+)(?=[0-9a-zA-Z-]{0,21}\d)[0-9a-zA-Z]{4,10}(?:-[0-9a-zA-Z]{4,10})?){0,40}[ \t]*\.?[ \t]*(?=\n|$))?(?:\n[ \t]*(?=\n))?(?:\n[ \t]*(?:[-*\u2022]|\d{1,2}[.)])?[ \t]*(?=[0-9a-zA-Z -]{0,22}\d)[0-9a-zA-Z]{4,10}(?:[- ][0-9a-zA-Z]{4,10})?(?:(?:[ \t]*[,;][ \t]*|[ \t]{2,}|\t)(?=[0-9a-zA-Z-]{0,21}\d)[0-9a-zA-Z]{4,10}(?:-[0-9a-zA-Z]{4,10})?){0,8}[ \t]*(?=\n|$)){0,40})"
 )
 # `root pw X`, `(pw X)`, `admin, pass X`: a short name for a password, before a value
@@ -9068,6 +9284,8 @@ class Redactor:
                 core = value.rstrip(".")
                 if re.fullmatch(r"a[0-9a-f]{16}", core):
                     return value  # (a Claude Code agent's id)
+                if m.group("noun").lower() == "keys" and not re.fullmatch(r"[0-9a-fA-F]{16,}", core):
+                    return value  # (keys of no named kind: only a hex key reads as one, not `createdAt2024Index`)
                 if re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", core):
                     if not re.search(r"(?i)(?:api|access|secret|auth)[ _-]?keys|tokens", m.group(0)) or re.search(r"(?i)[_-]?id[\"']?[ \t]*[:=][ \t]*[\"']?$", x.string[max(0, x.start() - 12) : x.start()]):
                         return value
@@ -9108,7 +9326,7 @@ class Redactor:
         return "".join(out) + text[done:]
 
     def _text(self, text: str) -> str:
-        if ("environ" in text or "getenv" in text) and ENV_FALLBACK_RE.search(text):
+        if ("environ" in text or "getenv" in text or "config(" in text or "Field(" in text or "env(" in text or "env." in text) and ENV_FALLBACK_RE.search(text):
             def fallback(m: re.Match) -> str:
                 value = m.group("value")
                 if MASK in value or names_setting(m.group("name")) or not should_mask(secret_kind(m.group("name")), m.group("name"), value, "quoted"):
@@ -9160,6 +9378,30 @@ class Redactor:
                 self.count += 1
                 return m.group(0)[: m.start(1) - m.start()] + MASK
             text = BASIC_OUTPUT_RE.sub(encoded, text)  # (its output, shown below it)
+        if "+ base64" in text and BASIC_TRACE_RE.search(text):
+            def traced(m: re.Match) -> str:
+                value = m.group(1)
+                try:
+                    plain = base64.b64decode(value + "=" * (-len(value) % 4), validate=True).decode("utf-8")
+                except (ValueError, UnicodeDecodeError):
+                    return m.group(0)
+                password = plain.partition(":")[2].strip()
+                if not password or MASK in value:
+                    return m.group(0)
+                self.remember(value)
+                self.remember(password, password=True)  # (the password, in the traced command above it)
+                self.count += 1
+                return m.group(0)[: m.start(1) - m.start()] + MASK
+            found_pw: list = []
+            def traced_pw(m: re.Match) -> str:
+                out = traced(m)
+                if out != m.group(0):
+                    found_pw.append(base64.b64decode(m.group(1) + "=" * (-len(m.group(1)) % 4)).decode("utf-8").partition(":")[2].strip())
+                return out
+            text = BASIC_TRACE_RE.sub(traced_pw, text)
+            for pw in found_pw:
+                if len(pw) >= 6:
+                    text = re.sub(r"(?<![\w])" + re.escape(pw) + r"(?![\w])", MASK, text)
         if re.search(r"(?i)\b(?:recovery|backup|2fa|mfa|two[ -]factor)[ \t-]+codes?\b", text):
             text = self.recovery_codes(text)
         if re.search(r"(?i)(?<![\w-])(?:pw|pass)[ \t]+\S", text):
@@ -10647,7 +10889,7 @@ def _first_timestamp(path: Path) -> str:
     try:
         with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
             for line in fh:
-                line = line.lstrip(" \t\ufeff") if "\ufeff" in line[:8] else line  # (byte-order marks: no part of the record)
+                line = line.strip(" \t\r\n\ufeff") if "\ufeff" in line[:8] or "\ufeff" in line[-8:] else line  # (byte-order marks: no part of the record)
                 d = _loads(line)
                 if isinstance(d, dict) and isinstance(d.get("timestamp"), str):
                     return d["timestamp"]

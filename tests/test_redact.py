@@ -112,6 +112,13 @@ class Round100Secrets(unittest.TestCase):
                   "keys:\n- a60ddfb4bb64e3456\n- aa0f717e55d145d4b"):
             self.assertEqual(masked(t), t, t)
 
+    def test_round103_forms(self):
+        for t, v in (("GitHub recovery codes\n\n%s    f6g7h-8i9j0", "a1b2c-3d4e5"), ("SECRET_KEY = config('SECRET_KEY', default='%s')", "django-insecure-9x8c7v6b5n4m3"),
+                     ("api_key: str = Field(default='%s')", "ak_live_7h6g5f4d3s2a1"), ("+ printf 'deploy:%%s' %s\n+ base64 -w0\nZGVwbG95Olp6OVl5OFh4N1d3Ng==", "Zz9Yy8Xx7Ww6")):
+            self.assertNotIn(v, masked(t % v), t)
+        for t in ("Sort keys: createdAt2024Index, updatedTimestampV2", "The recovery codes\nare printed once.", "name: str = Field(default='hello world')", "PORT = config('PORT', default='8080')"):
+            self.assertEqual(masked(t), t, t)
+
     def test_punctuation_kept(self):
         self.assertEqual(masked("(Xk9mPq2rT7vL) is my password"), "(%s) is my password" % ce.MASK)
         self.assertEqual(masked("Xk9mPq2rT7vL, is my password"), "%s, is my password" % ce.MASK)
