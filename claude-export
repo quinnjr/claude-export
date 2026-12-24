@@ -871,17 +871,17 @@ def clean_user_text(text: str, keep_reminders: bool) -> str:
     return text.strip()
 
 
-def message_closed(part: str) -> bool:
-    """Whether a cut record's message was written whole before the cut
+def closed_message(part: str) -> dict | None:
+    """A cut record's message, if it was written whole before the cut
     (cut in a field after it: `requestId`, `timestamp`)."""
     at = part.find('"message":{')
     if at < 0:
-        return False
+        return None
     try:
-        json.JSONDecoder().raw_decode(part, at + len('"message":'))
+        message, _ = json.JSONDecoder().raw_decode(part, at + len('"message":'))
     except ValueError:
-        return False
-    return True
+        return None
+    return message if isinstance(message, dict) else None
 
 
 def salvage_line(line: str) -> list[dict]:
@@ -1075,6 +1075,8 @@ def damaged_records(line: str, number: int) -> list[dict]:
                     texts.append(t)
             texts = texts[:1]  # (the tool's own copy of it repeats it)
         text = "\n\n".join(t for t in texts if t.strip())
+        whole = closed_message(part) if kind in ("user", "assistant") else None
+        attached = [n for b in whole.get("content") or [] if (n := attachment_note(b))] if whole and isinstance(whole.get("content"), list) and kind == "user" else []
         found.append(
             {
                 **base,
@@ -1086,7 +1088,8 @@ def damaged_records(line: str, number: int) -> list[dict]:
                 # (a prompt stored as one string, with its closing quote)
                 "complete": (kind == "user" and any(
                     json_string_end(part, m.end()) < len(part) for m in re.finditer(r'(?:"role":"user","content"|"type":"queued_command","prompt"):"', part)
-                )) or (kind in ("user", "assistant") and bool(text.strip()) and message_closed(part)),
+                )) or (bool(text.strip()) and whole is not None),
+                **({"_attached": attached} if attached else {}),
                 "harness": '"isMeta":true' in part or '"isCompactSummary":true' in part or re.search(r'"origin":\{"kind":"(?!human"|(?:h(?:u(?:m(?:a(?:n)?)?)?)?)?$)', part) is not None,
                 # The fields that name the sender are written after the text.
                 "sender_known": '"origin":{"kind":"human"' in part or '"userType"' in part,
@@ -7109,6 +7112,32 @@ SETTING_REF_RE = re.compile(r"[A-Za-z]?[a-z]+(?:_[a-z]+)*(?:\.(?:[a-z]+(?:_[a-z]
 INDEXED_RE = re.compile(r"[A-Za-z_]\w{0,40}(?:(?:\.|->|\?\.)[A-Za-z_]\w{0,40}){0,6}(?:\[-?\w{1,30}\]){1,4}!?(?:\.[a-z_]\w{0,30}(?:\(\))?){0,4}[,;)]{0,3}")
 
 
+YAML_PREFIX = r"(?:[ \t]*\d{1,6}(?:\t|→|[ \t]*[│|:][ \t]?))?[ \t]*"  # (after a line number, as Read and `cat -n` show it)
+YAML_KEY_LINE_RE = re.compile(YAML_PREFIX + r"(?:-[ \t]+)?[\w.-]{1,60}:(?:[ \t]|$)")
+YAML_FIELD_WORDS = frozenset(
+    "hidden varchar char nvarchar text string str binary blob bytes uuid int integer bool boolean number object array any date datetime email url enum "
+    "nullable unique indexed index write-only writeonly read-only readonly masked sensitive encrypted encrypt omitted hashed hash salted plaintext plain "
+    "secure private protected obscured filtered redacted secret password required optional none null nil empty blank unset default inherit inherited auto "
+    "generated random prompt ask interactive stdin file env vault keychain bcrypt argon2 argon2id scrypt pbkdf2 md5 sha1 sha256 sha512 tbd todo n/a".split()
+)
+
+
+def yaml_mapping_line(text: str, at: int, value: str) -> bool:
+    """Whether the value at `at` is the whole value of a `key: value` line
+    with another key's line just above or below it (a YAML file, not prose)."""
+    if value.lower() in YAML_FIELD_WORDS or any(len(value) >= 4 and value.lower() in run for run in ("abcdefghijklmnopqrstuvwxyz", "qwertyuiop", "asdfghjkl", "0123456789")):
+        return False  # (what kind of field it is, or an example: `password: abcdefgh`)
+    start = text.rfind("\n", 0, at) + 1
+    end = text.find("\n", at)
+    end = len(text) if end < 0 else end
+    if not re.fullmatch(YAML_PREFIX + r"(?:-[ \t]+)?[\w.-]{1,60}:[ \t]+" + re.escape(value) + r"[ \t]*(?:#.*)?\r?", text[start:end]):
+        return False
+    above = text[text.rfind("\n", 0, max(0, start - 1)) + 1 : max(0, start - 1)] if start else ""
+    below_end = text.find("\n", end + 1)
+    below = text[end + 1 : len(text) if below_end < 0 else below_end] if end < len(text) else ""
+    return any(YAML_KEY_LINE_RE.match(line) for line in (above, below))
+
+
 def should_mask(kind: str | None, name: str, value: str, style: str) -> bool:
     """style: 'quoted' (a string literal or JSON value), 'env' (NAME=value),
     'spaced' (name = value, as in code) or 'colon' (name: value)."""
@@ -7460,6 +7489,11 @@ GIVEN_PASSWORD_RES = [
         r"(?#opaque)(?#named)((?i:\b(?:client|app|consumer|oauth)[ _-]?secret|\bapi[ _-]?key)(?:[ \t]+(?:is|was))?(?:[ \t]*:)?[ \t]+[\"'`]?)"
         r"((?=[A-Za-z0-9_~.+/=-]{0,200}\d)(?=[A-Za-z0-9_~.+/=-]{0,200}[A-Za-z])(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{20,128}|[A-Za-z0-9_~.+/=-]{16,200}))(?=[\"'`]?(?:[\s,;:!?)]|\.(?:\s|$)|$))"
     )) for w in ("ecret", "ey", "EY", "ECRET")),
+    # (`auth token <hex>`, `Secret key <hex>`: no colon, a hex or UUID value)
+    *((w, re.compile(
+        r"(?#opaque)(?#named)((?i:\b(?:auth|access|bearer|refresh|api)[ _-]?token|\bsecret[ _-]?key)(?:[ \t]+(?:is|was))?(?:[ \t]*:)?[ \t]+[\"'`]?)"
+        r"((?=[0-9a-fA-F-]{0,200}\d)(?=[0-9a-fA-F-]{0,200}[a-fA-F])(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{20,128}))(?=[\"'`]?(?:[\s,;:!?)]|\.(?:\s|$)|$))"
+    )) for w in ("oken", "OKEN", "ey", "EY")),
     # (`use X for JWT_SECRET`, `put X as the DB_PASSWORD`)
     *((w, re.compile(
         r"((?i:\b(?:use|using|set|put|try|take|enter|paste|pass|with)[ \t]+)[\"'`]?)" + _STRONG + r"(?=[\"'`]?[ \t]+(?:as|for)[ \t]+(?:(?i:the|my|your|our)[ \t]+)?[\"'`]?[A-Z][A-Z0-9]{0,30}(?:_[A-Z0-9]{1,30}){0,4}_(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD)\b)"
@@ -8667,7 +8701,7 @@ class Redactor:
                     return MASK + value[len(core) :]
                 mixed = bool(re.search("[a-z]", core) and re.search("[A-Z]", core) and re.fullmatch(r"[A-Za-z0-9+/=]+", core) and (random_letters(core) or scattered(core) or (re.search(r"\d", core) and unsayable(core))))
                 if (
-                    (not mixed and len(re.findall(r"\d", core)) < 3) or len(re.findall("[A-Za-z]", core)) < 3 or MASK in core
+                    (not mixed and len(re.findall(r"\d", core)) < 3) or (len(re.findall("[A-Za-z]", core)) < 3 and not re.fullmatch(r"(?=[0-9a-f]*[a-f])[0-9a-f]{16,}", core)) or MASK in core
                     or re.search(r"(?i)(?:sha\d*|md5|hash|digest|commit|checksum|fingerprint|integrity|[_-]?id|uuid|path|file|url)s?[\"']?[ \t]*[:=][ \t]*[\"'`]?(?:sha\d+[:-])?$", x.string[max(0, x.start() - 40) : x.start()])
                     or not should_mask("secret", "token", core, "quoted") or not (mixed or generated_word(core) or re.fullmatch(r"[0-9a-fA-F]{16,}", core))
                 ):
@@ -9550,6 +9584,8 @@ class Redactor:
                 style = "spaced"
             elif re.fullmatch(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+", name):
                 style = "env"  # `POSTGRES_PASSWORD: value` in compose files
+            elif yaml_mapping_line(m.string, m.start(3), value):
+                style = "env"  # `password: letmein` among other keys of a YAML file
             else:
                 style = "colon"
             if style in ("spaced", "colon") and re.fullmatch(r"[A-Za-z_]\w*", value) and re.match(
@@ -9851,12 +9887,16 @@ def output_target(args, info: SessionInfo, source: Path, profiles: dict[str, Pat
     standard = [HOME / ".claude", Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "claude"]
     if os.environ.get("CLAUDE_CONFIG_DIR"):
         standard.append(Path(os.environ["CLAUDE_CONFIG_DIR"]).expanduser())
-    for root in [*profiles.values(), *standard]:
+    # (and the projects folder the transcript itself is in, found or not)
+    own = [p.parent for p in source.resolve().parents if p.name == "projects"][:1]
+    for root in [*profiles.values(), *standard, *own]:
         try:
             resolved.relative_to((root / "projects").resolve())
         except ValueError:
             continue
         sys.exit(f"Refusing to write inside a Claude profile's projects folder: {out}")
+    if resolved.suffix.lower() == ".jsonl" and resolved.is_file():
+        sys.exit(f"Refusing to overwrite a .jsonl file with Markdown: {out}")
     # An open file of some process (/dev/stdout, /dev/fd/63, a link to one) is
     # written to as it is, never replaced by the file it leads to: a
     # redirection may be appending to that (`-o /dev/stdout >> log`).
@@ -9953,6 +9993,25 @@ def cmd_export(args, profiles):
     for r in records:
         args.redactor.learn_record(r, shown=id(r) in shown)
     del records
+    # (and the subagents' transcripts, left out without --subagents: a secret
+    # an agent found can be quoted bare in the main transcript)
+    args.subs_unread = False
+    if args.redactor.enabled and not args.subagents and not is_subagent_file:
+        try:
+            unread = sorted((path.with_suffix("") / "subagents").rglob("*.jsonl")) if (path.with_suffix("") / "subagents").is_dir() else []
+        except OSError:
+            unread, args.subs_unread = [], True
+        budget = SUBAGENT_LEARN_BYTES
+        for sub in [*unread, *sibling_subagents(path)]:
+            try:
+                budget -= sub.stat().st_size
+                if budget < 0:
+                    args.subs_unread = True
+                    break
+                for r in load_records(sub):
+                    args.redactor.learn_record(r, shown=False)
+            except OSError:
+                args.subs_unread = True
     # A subagent transcript given by path: every record is a sidechain.
     is_subagent = is_subagent_file or (
         any(r.get("type") in ("user", "assistant") for r in chain)
@@ -10140,8 +10199,8 @@ def cmd_export(args, profiles):
             f"masked {masked} likely secret(s) as [REDACTED]; masking is best-effort, "
             "so check before sharing (--no-redact to keep them)"
         )
-    if args.redactor.enabled and not args.subagents and not is_subagent and ((path.with_suffix("") / "subagents").is_dir() or sibling_subagents(path)):
-        warn("subagent transcripts were not read: a secret named only there can't be recognised where it is quoted (--subagents includes them)")
+    if args.redactor.enabled and not args.subagents and not is_subagent and getattr(args, "subs_unread", False):
+        warn("some subagent transcripts were not read (too large or unreadable): a secret named only there can't be recognised where it is quoted (--subagents includes them)")
     elif args.no_redact:
         warn("secrets were not masked (--no-redact); check the export before sharing it")
     if chars > LARGE_EXPORT_CHARS:
@@ -10171,6 +10230,9 @@ def _first_timestamp(path: Path) -> str:
     except OSError:
         pass
     return ""
+
+
+SUBAGENT_LEARN_BYTES = 512 * 1024 * 1024  # (read for secrets without --subagents: up to this much)
 
 
 def select_subagents(path: Path, chain: list[dict], args) -> list[Path]:
@@ -10238,13 +10300,14 @@ def render_subagents(subs: list[Path], args):
         damaged = sum(1 for r in sub_chain if r["type"] == "corrupt" and r.get("kind") not in ("other", "thinking") and not r.get("_from_gap"))
         if damaged:
             args.damaged_subs = {**getattr(args, "damaged_subs", {}), sub.stem: damaged}
-        lost_places = sum(1 for r in sub_chain if r.get("_gap_first") or r.get("_gap"))  # (records lost whole: rebuilt from the copies, or marked)
-        if lost_places:
-            args.lost_subs = {**getattr(args, "lost_subs", {}), sub.stem: lost_places}
         for r in sub_records:
             args.redactor.learn_record(r, shown=r.get("type") != "corrupt")
         sub_chain, forked = drop_fork_inheritance(sub_chain)
+        shown_before = getattr(args, "lost_shown", 0)
         sub_turns = build_turns(sub_chain, args, subagent=True)
+        lost_places = getattr(args, "lost_shown", 0) - shown_before  # (counted as shown, as for the main transcript)
+        if lost_places:
+            args.lost_subs = {**getattr(args, "lost_subs", {}), sub.stem: lost_places}
         desc = one_line(args.redactor.text(str(meta.get("description") or task_title(sub_chain) or sub.stem)), 200)  # redact first
         desc = escape_turn_headings(desc).lstrip("\\")
         carried = sub.name in getattr(args, "carried_subagents", set())

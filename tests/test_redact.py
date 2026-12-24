@@ -1,0 +1,90 @@
+"""Masking: values that must be masked, and ordinary text that must not."""
+
+import random
+import secrets
+import string
+import unittest
+
+from session import load_tool
+
+ce = load_tool()
+
+
+def masked(text: str) -> str:
+    return ce.Redactor(True).text(text)
+
+
+def rand(n: int) -> str:
+    return "".join(random.choice(string.ascii_letters + string.digits) for _ in range(n))
+
+
+class Masked(unittest.TestCase):
+    def assertHidden(self, template: str, value: str):
+        out = masked(template % value)
+        self.assertNotIn(value, out, template)
+
+    def test_basic_auth_anywhere(self):
+        for _ in range(10):
+            p = "Kj7hG" + rand(3) + "fD3s"
+            for f in ("<bash-input>echo -n admin:%s | base64</bash-input>", 'echo -n "admin:%s" | base64',
+                      "I ran `echo -n ci-bot:%s | base64`", 'AUTH=$(echo -n "admin:%s" | base64)'):
+                self.assertHidden(f, p)
+
+    def test_recovery_codes(self):
+        for _ in range(10):
+            c = [secrets.token_hex(3)[:5] + "-" + secrets.token_hex(3)[:5] for _ in range(3)]
+            out = masked("my recovery codes, store them:\n\n%s\n%s\n%s\n\nok" % tuple(c))
+            for v in c:
+                self.assertNotIn(v, out)
+        self.assertHidden("backup codes: %s, 29384756", "84729163")
+        self.assertHidden("recovery code: %s", "a7b2c-9d3e1")
+
+    def test_pw_shorthand(self):
+        for _ in range(10):
+            p = "Kj7hG" + rand(3) + "fD3s"
+            for f in ("root pw %s", "ssh root@10.0.0.5 (pw %s)", "login is admin, pass %s"):
+                self.assertHidden(f, p)
+
+    def test_hex_after_token_label(self):
+        for _ in range(10):
+            h = secrets.token_hex(16)
+            for f in ("Twilio auth token %s", "and access token %s", "Access token %s", "here it is: auth token %s",
+                      "Secret key %s", "and secret key %s", "bearer token %s"):
+                self.assertHidden(f, h)
+
+    def test_yaml_plain_password(self):
+        for w in ("marmalade", "letmein", "Marmalade-Sky", "fluffybunny"):
+            self.assertHidden("production:\n  adapter: postgresql\n  username: deploy\n  password: %s\n", w)
+            self.assertHidden("     1\tdb:\n     2\t  user: x\n     3\t  password: %s\n", w)
+
+    def test_hex_key_list_items(self):
+        for _ in range(200):
+            key, h = "Kk8zLm3P" + rand(8), secrets.token_hex(8)
+            out = masked("API keys for staging: %s, %s" % (key, h))
+            self.assertNotIn(key, out)
+            self.assertNotIn(h, out)
+
+
+class Kept(unittest.TestCase):
+    def test_unchanged(self):
+        for t in (
+            'echo -n "user:PASS" | base64', 'echo -n "admin:\\$PASS" | base64', 'echo -n "admin:$PASS" | base64',
+            "echo hello:world | base64 -d", "echo -n admin:password | base64",
+            "backup codes: stored in /tmp/claude-1000/s/x", "Recovery codes:\\nUse the following code\\ 9",
+            "2FA backup codes saved to ~/codes-2024.txt", "recovery codes: see docs/mfa-2024.md for details",
+            "the access token 0123456789 expires", "auth token expired at 2024-01-01",
+            "commit 1f8e7d6c5b4a39281706f5e4d3c2b1a0e1f2a3b4 changed the auth token handling",
+            "refresh token rotation (see PR #4821)", "Password: required", "password:\n  min_length: 12\n  require: symbols",
+            "API keys for staging: 2024010112345678", "tokens: 1234567890123456, 9876543210987654",
+            "wifis:\n  wlan0:\n    password: abcdefgh\n    hidden: true",
+        ):
+            self.assertEqual(masked(t), t, t)
+
+    def test_yaml_field_words(self):
+        for v in ("string", "hidden", "varchar", "write-only", "encrypted", "required", "${DB_PASSWORD}", "changeme", "true"):
+            t = "username: string\npassword: %s\nemail: string" % v
+            self.assertEqual(masked(t), t, v)
+
+
+if __name__ == "__main__":
+    unittest.main()
