@@ -65,6 +65,20 @@ class Masked(unittest.TestCase):
             self.assertNotIn(h, out)
 
 
+class LearnedUnshown(unittest.TestCase):
+    """Secrets named in a transcript that isn't shown (a subagent's) are
+    masked where the shown one quotes them bare."""
+
+    def test_forms(self):
+        for text in ("./.env:DB_PASSWORD=%s", "password: %s", "  password: %s\n  user: deploy", "export API_TOKEN='%s'",
+                     "auth token %s", "Credentials:\n  user: admin\n  password: %s", "root pw %s"):
+            v = "Zq7Lm3Np9Rt5Vx" + rand(4)
+            r = ce.Redactor(True)
+            record = {"message": {"role": "user", "content": [{"type": "tool_result", "content": "line one\n" + text % v + "\nmore"}]}}
+            ce.learn_named(r, record, set())
+            self.assertNotIn(v, r.echo(r.text("The agent found %s." % v)), text)
+
+
 class Kept(unittest.TestCase):
     def test_unchanged(self):
         for t in (

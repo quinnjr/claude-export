@@ -10002,6 +10002,7 @@ def cmd_export(args, profiles):
         except OSError:
             unread, args.subs_unread = [], True
         budget = SUBAGENT_LEARN_BYTES
+        seen: set = set()
         for sub in [*unread, *sibling_subagents(path)]:
             try:
                 budget -= sub.stat().st_size
@@ -10009,7 +10010,7 @@ def cmd_export(args, profiles):
                     args.subs_unread = True
                     break
                 for r in load_records(sub):
-                    args.redactor.learn_record(r, shown=False)
+                    learn_named(args.redactor, r, seen)
             except OSError:
                 args.subs_unread = True
     # A subagent transcript given by path: every record is a sidechain.
@@ -10233,6 +10234,42 @@ def _first_timestamp(path: Path) -> str:
 
 
 SUBAGENT_LEARN_BYTES = 512 * 1024 * 1024  # (read for secrets without --subagents: up to this much)
+SECRET_WORD_RE = re.compile(r"(?i)pass|secret|token|key|cred|\bpw\b|bearer|codes?\b|base64|-----BEGIN")
+# (a line that gives a value: a secret's name, then `:`/`=` or the value itself)
+SECRET_LINE_RE = re.compile(
+    r"(?i)(?:pass(?:word|wd|phrase)?s?|pwd|secret|token|api[ _-]?key|access[ _-]?key|private[ _-]?key|credentials?|\bpw|bearer|recovery|backup|auth)"
+    r"[\w.\"'\]-]{0,30}[ \t]*(?:[:=]|(?:is|was)?[ \t]+[\"'`]?(?=[^\s\"'`]{0,80}\d)[^\s\"'`]{6,})|-----BEGIN|\|[ \t]*base64"
+)
+
+
+def learn_named(redactor: "Redactor", record: dict, seen: set) -> None:
+    """Learn the secrets a record names, quickly: only lines that give a
+    secret's value (`password: X`, `TOKEN=X`, `auth token X`) and, after a
+    label ending in a colon, the lines below it go through the masker. For
+    transcripts that aren't shown; text seen before is skipped."""
+    def strings(x):
+        if isinstance(x, str):
+            yield x
+        elif isinstance(x, dict):
+            for v in x.values():
+                yield from strings(v)
+        elif isinstance(x, list):
+            for v in x:
+                yield from strings(v)
+    for text in strings(record.get("message")):
+        if len(text) < 8 or not SECRET_WORD_RE.search(text):
+            continue
+        lines = text.split("\n")
+        keep: list[int] = []
+        for i, line in enumerate(lines):
+            if len(line) <= 2000 and SECRET_LINE_RE.search(line):
+                keep.extend(range(i, min(len(lines), i + (8 if line.rstrip().endswith(":") or "-----BEGIN" in line else 1))))
+        if keep:
+            chunk = "\n".join(lines[i] for i in sorted(set(keep)))
+            key = hash(chunk)
+            if key not in seen:
+                seen.add(key)
+                redactor.text(chunk)
 
 
 def select_subagents(path: Path, chain: list[dict], args) -> list[Path]:
