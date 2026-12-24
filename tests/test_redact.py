@@ -1,0 +1,150 @@
+"""Masking: values that must be masked, and ordinary text that must not."""
+
+import random
+import secrets
+import string
+import unittest
+
+from session import load_tool
+
+ce = load_tool()
+
+
+def masked(text: str) -> str:
+    return ce.Redactor(True).text(text)
+
+
+def rand(n: int) -> str:
+    return "".join(random.choice(string.ascii_letters + string.digits) for _ in range(n))
+
+
+class Masked(unittest.TestCase):
+    def assertHidden(self, template: str, value: str):
+        out = masked(template % value)
+        self.assertNotIn(value, out, template)
+
+    def test_basic_auth_anywhere(self):
+        for _ in range(10):
+            p = "Kj7hG" + rand(3) + "fD3s"
+            for f in ("<bash-input>echo -n admin:%s | base64</bash-input>", 'echo -n "admin:%s" | base64',
+                      "I ran `echo -n ci-bot:%s | base64`", 'AUTH=$(echo -n "admin:%s" | base64)'):
+                self.assertHidden(f, p)
+
+    def test_recovery_codes(self):
+        for _ in range(10):
+            c = [secrets.token_hex(3)[:5] + "-" + secrets.token_hex(3)[:5] for _ in range(3)]
+            out = masked("my recovery codes, store them:\n\n%s\n%s\n%s\n\nok" % tuple(c))
+            for v in c:
+                self.assertNotIn(v, out)
+        self.assertHidden("backup codes: %s, 29384756", "84729163")
+        self.assertHidden("recovery code: %s", "a7b2c-9d3e1")
+
+    def test_pw_shorthand(self):
+        for _ in range(10):
+            p = "Kj7hG" + rand(3) + "fD3s"
+            for f in ("root pw %s", "ssh root@10.0.0.5 (pw %s)", "login is admin, pass %s"):
+                self.assertHidden(f, p)
+
+    def test_hex_after_token_label(self):
+        for _ in range(10):
+            h = secrets.token_hex(16)
+            for f in ("Twilio auth token %s", "and access token %s", "Access token %s", "here it is: auth token %s",
+                      "Secret key %s", "and secret key %s", "bearer token %s"):
+                self.assertHidden(f, h)
+
+    def test_yaml_plain_password(self):
+        for w in ("marmalade", "letmein", "Marmalade-Sky", "fluffybunny"):
+            self.assertHidden("production:\n  adapter: postgresql\n  username: deploy\n  password: %s\n", w)
+            self.assertHidden("     1\tdb:\n     2\t  user: x\n     3\t  password: %s\n", w)
+
+    def test_hex_key_list_items(self):
+        for _ in range(200):
+            key, h = "Kk8zLm3P" + rand(8), secrets.token_hex(8)
+            while h.isdigit():
+                h = secrets.token_hex(8)  # (digits only: a number, kept, as in Kept)
+            out = masked("API keys for staging: %s, %s" % (key, h))
+            self.assertNotIn(key, out)
+            self.assertNotIn(h, out)
+
+
+class LearnedUnshown(unittest.TestCase):
+    """Secrets named in a transcript that isn't shown (a subagent's) are
+    masked where the shown one quotes them bare."""
+
+    def test_forms(self):
+        for text in ("./.env:DB_PASSWORD=%s", "password: %s", "  password: %s\n  user: deploy", "export API_TOKEN='%s'",
+                     "auth token %s", "Credentials:\n  user: admin\n  password: %s", "root pw %s"):
+            v = "Zq7Lm3Np9Rt5Vx" + rand(4)
+            r = ce.Redactor(True)
+            record = {"message": {"role": "user", "content": [{"type": "tool_result", "content": "line one\n" + text % v + "\nmore"}]}}
+            ce.learn_named(r, record, set())
+            self.assertNotIn(v, r.echo(r.text("The agent found %s." % v)), text)
+
+
+class NotLearnedUnshown(unittest.TestCase):
+    """Words, labels and code in an unshown transcript are never learned."""
+
+    def test_plain(self):
+        for text in ("password: python3", "password: letmein", "    pattern = r'[A-Za-z0-9_+/=.@!#$%^&*~-]{9,}'", "TOKEN=+data64.b64encode(x)",
+                     "password:\n  min_length: 12", "secret_key: settings.SECRET_KEY", "auth token: v1.2.3"):
+            r = ce.Redactor(True)
+            ce.learn_named(r, {"message": {"role": "user", "content": [{"type": "tool_result", "content": text}]}}, set())
+            for word in ("python3", "letmein", "A-Za-z0-9_", "data64", "min_length", "settings", "v1.2.3"):
+                self.assertEqual(r.echo("see " + word + " here"), "see " + word + " here", (text, word))
+
+
+class Round100Secrets(unittest.TestCase):
+    def test_forms(self):
+        for t, v in (('PASSWORD = os.environ.get("X", "%s")', "fallbackSecret99!"), ('api_key: str = os.getenv("K", "%s")', "Zq7Lm3Np9Rt5Vx"),
+                     ("%s is my password", "hunter2"), ("ssh user:%s@host", "Pa$$w0rd"), ("scp -P 22 deploy:%s@10.0.0.5:/tmp/x .", "Xk9mQ2vL")):
+            self.assertNotIn(v, masked(t % v), t)
+
+    def test_no_doubled_masks(self):
+        out = masked("HRKU-aB3dE5gH7jK9mN1pQ3sT5vX7zB9dF1h\nnpm_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789")
+        self.assertNotIn(ce.MASK + ce.MASK, out)
+
+    def test_round102_forms(self):
+        for t, v in (('"password": os.environ.get("PG", "%s")', "Hunter2Pass!"), ('DB_PASS = os.environ.get("DB_PASS", default="%s")', "Qw3rtyUiop"),
+                     ('SECRET_KEY_BASE = os.environ.get("SKB", "%s")', "a8f9d7e6c5b4a3f2e1d0"), ("Recovery codes:\n%s  7d1e-0a3f", "4f8a-2b9c"),
+                     ("keys:\n- %s\n- 9f8e7d6c5b4a3210", "0a1b2c3d4e5f6789"), ("$ echo admin:Hunter22pw | base64\n%s", "YWRtaW46SHVudGVyMjJwdwo=")):
+            self.assertNotIn(v, masked(t % v), t)
+        for t in ("ssh host 'docker pull node:20-alpine@sha256:abc'", "$ echo hello | base64\naGVsbG8K", "keys: ctrl, alt, shift", "monkeys: 0a1b2c3d4e5f6789",
+                  "keys:\n- a60ddfb4bb64e3456\n- aa0f717e55d145d4b"):
+            self.assertEqual(masked(t), t, t)
+
+    def test_punctuation_kept(self):
+        self.assertEqual(masked("(Xk9mPq2rT7vL) is my password"), "(%s) is my password" % ce.MASK)
+        self.assertEqual(masked("Xk9mPq2rT7vL, is my password"), "%s, is my password" % ce.MASK)
+
+    def test_kept(self):
+        for t in ("OAuth2 is the password grant type", "bcrypt12 was the password algorithm", "python3 is the password checker script we run",
+                  'secret_manager_region = os.getenv("SECRET_REGION", "us-east-1")', "rsync -av src/ remote:backups@host", "scp build.tar web:releases@latest"):
+            self.assertEqual(masked(t), t, t)
+        for t in ('HOST = os.environ.get("HOST", "localhost")', 'PASSWORD = os.environ.get("PW", "")', "this is my password manager",
+                  "that is the password field", "ssh git@github.com", "see user:group@host for docs", "The token is the password"):
+            self.assertEqual(masked(t), t, t)
+
+
+class Kept(unittest.TestCase):
+    def test_unchanged(self):
+        for t in (
+            'echo -n "user:PASS" | base64', 'echo -n "admin:\\$PASS" | base64', 'echo -n "admin:$PASS" | base64',
+            "echo hello:world | base64 -d", "echo -n admin:password | base64",
+            "backup codes: stored in /tmp/claude-1000/s/x", "Recovery codes:\\nUse the following code\\ 9",
+            "2FA backup codes saved to ~/codes-2024.txt", "recovery codes: see docs/mfa-2024.md for details",
+            "the access token 0123456789 expires", "auth token expired at 2024-01-01",
+            "commit 1f8e7d6c5b4a39281706f5e4d3c2b1a0e1f2a3b4 changed the auth token handling",
+            "refresh token rotation (see PR #4821)", "Password: required", "password:\n  min_length: 12\n  require: symbols",
+            "API keys for staging: 2024010112345678", "tokens: 1234567890123456, 9876543210987654",
+            "wifis:\n  wlan0:\n    password: abcdefgh\n    hidden: true",
+        ):
+            self.assertEqual(masked(t), t, t)
+
+    def test_yaml_field_words(self):
+        for v in ("string", "hidden", "varchar", "write-only", "encrypted", "required", "${DB_PASSWORD}", "changeme", "true"):
+            t = "username: string\npassword: %s\nemail: string" % v
+            self.assertEqual(masked(t), t, v)
+
+
+if __name__ == "__main__":
+    unittest.main()

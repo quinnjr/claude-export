@@ -1,0 +1,554 @@
+"""End to end: lost or damaged records rebuilt from the copies sent to the
+model, warnings, and where the export may be written."""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from session import Session, export
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.home = self.dir / "home"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_tool(self, path, *args):
+        return export(path, "-o", "-", *args, home=self.home)
+
+
+def interrupted_twice():
+    s = Session()
+    s.prompt("deploy to staging")
+    call = s.call("t1", "Bash", {"command": "make deploy"}, "Deploying.")
+    res = s.result("t1", "The user doesn't want to proceed with this tool use. The tool use was rejected.", err=True)
+    s.interrupt()
+    s._rec("user", {"role": "user", "content": "wait, run the tests first"})
+    s.interrupt()
+    s._rec("user", {"role": "user", "content": "actually just lint"})
+    s.copy("assistant", call)
+    intr = {"type": "text", "text": "[Request interrupted by user]"}
+    s.copy("user", [res, intr, {"type": "text", "text": "wait, run the tests first"}, intr, {"type": "text", "text": "actually just lint"}])
+    s.reply("Lint is clean.")
+    s.prompt("ok")
+    s.copy("assistant", [{"type": "text", "text": "Lint is clean."}])
+    s.reply("Done.")
+    return s
+
+
+class Rebuilt(Base):
+    def test_prompt_between_two_interruptions(self):
+        s = interrupted_twice()
+        lines = s.jsonl()
+        full, _, _ = self.run_tool(s.write(self.dir / "a"))
+        self.assertIn("wait, run the tests first", full)
+        for i, line in enumerate(lines):
+            text = json.loads(line).get("message", {}).get("content")
+            if json.loads(line).get("type") == "user" and text in ("wait, run the tests first", "actually just lint") or (
+                isinstance(text, list) and text and text[0].get("text") == "[Request interrupted by user]"
+            ):
+                out, _, _ = self.run_tool(s.write(self.dir / f"d{i}", [x for k, x in enumerate(lines) if k != i]))
+                self.assertIn("wait, run the tests first", out, i)
+                self.assertIn("actually just lint", out, i)
+                self.assertNotIn("hold nothing more here", out, i)
+
+    def test_image_note_kept_on_rebuilt_prompt(self):
+        s = Session()
+        s.prompt("fix the login bug")
+        s.reply("Looking.")
+        img = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+        s.prompt([{"type": "text", "text": "IMGPROMPT see this screenshot"}, img])
+        s.copy("assistant", [{"type": "text", "text": "Looking."}])
+        s.reply("I see the error.")
+        s.prompt("ok")
+        lines = s.jsonl()
+        k = next(i for i, x in enumerate(lines) if "IMGPROMPT" in x and '"type":"user"' in x)
+        lines[k] = lines[k][: lines[k].find('"timestamp"') + 15]
+        out, _, _ = self.run_tool(s.write(self.dir / "a", lines))
+        self.assertIn("IMGPROMPT see this screenshot", out)
+        self.assertIn("_[image attached]_", out)
+
+    def test_cut_after_message_closed_is_whole(self):
+        s = Session()
+        s.prompt("fix the login bug")
+        s.reply("Looking.")
+        s.prompt("ok")
+        s.copy("assistant", [{"type": "text", "text": "Looking."}])
+        s.reply("Done.")
+        lines = s.jsonl()
+        k = max(i for i, x in enumerate(lines) if '"Done."' in x)
+        lines[k] = lines[k][: lines[k].find('"requestId"') + 14]
+        out, _, _ = self.run_tool(s.write(self.dir / "a", lines))
+        self.assertIn("Done.", out)
+        self.assertNotIn("could not be read", out)
+
+
+class Rewind(Base):
+    def test_cut_reply_is_not_a_rewind(self):
+        """A reply cut in half, its copy lost, and an earlier reply lost:
+        the turns between are kept (not taken for an abandoned branch)."""
+        s = Session()
+        prev = None
+        for i in range(6):
+            s.prompt(f"prompt number {i} please")
+            if prev:
+                s.copy("assistant", prev)
+            prev = s.reply(f"Done {i}.")
+        lines = []
+        for x in s.jsonl():
+            d = json.loads(x)
+            text = json.dumps(d.get("message", {}))
+            blob = d["type"] == "api-request-blob"
+            if "Done 1." in text and not blob:
+                continue
+            if "Done 4." in text and blob:
+                continue
+            lines.append(x[: len(x) // 2] if "Done 4." in text else x)
+        out, _, _ = self.run_tool(s.write(self.dir / "a", lines))
+        for i in range(6):
+            self.assertIn(f"prompt number {i} please", out)
+        for i in (0, 1, 2, 3, 5):
+            self.assertIn(f"Done {i}.", out)
+
+
+IMG = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"}}
+
+
+def image_session(content):
+    s = Session()
+    s.prompt("PROMPT_A fix the login bug")
+    s.reply("REPLY_A Looking.")
+    s.prompt(content)
+    s.copy("assistant", [{"type": "text", "text": "REPLY_A Looking."}])
+    s.reply("REPLY_B I see the error.")
+    s.prompt("PROMPT_C ok")
+    s.copy("assistant", [{"type": "text", "text": "REPLY_B I see the error."}])
+    s.reply("REPLY_C done")
+    return s
+
+
+class Round100(Base):
+    def test_image_notes_in_gaps(self):
+        text = {"type": "text", "text": "PROMPT_B see this screenshot"}
+        for name, content, cut in (("cut in image", [IMG, text], 160), ("text then image lost", [text, IMG], None), ("image only lost", [IMG], None)):
+            s = image_session(content)
+            lines = s.jsonl()
+            lines = lines[:3] + ([lines[3][:cut]] if cut else []) + lines[4:]
+            out, _, _ = self.run_tool(s.write(self.dir / name.replace(" ", "_"), lines))
+            body = out[out.find("REPLY_A"):]
+            self.assertIn("_[image attached]_", body, name)
+            self.assertLess(body.find("_[image attached]_"), body.find("REPLY_B"), name)
+            if any(b.get("type") == "text" for b in content):
+                self.assertIn("PROMPT_B see this screenshot", body, name)
+
+    def test_rewind_then_lost_prompt(self):
+        s = Session()
+        s.prompt("PROMPT_A start")
+        s.reply("REPLY_A one")
+        fork = s.last
+        s.prompt("PROMPT_X abandoned")
+        s.copy("assistant", [{"type": "text", "text": "REPLY_A one"}])
+        s.reply("REPLY_X abandoned reply")
+        s.last = fork
+        s.prompt("PROMPT_B instead")
+        s.reply("REPLY_B two")
+        s.prompt("PROMPT_C ok")
+        s.copy("assistant", [{"type": "text", "text": "REPLY_B two"}])
+        s.reply("REPLY_C done")
+        lines = s.jsonl()
+        k = next(i for i, x in enumerate(lines) if "PROMPT_B" in x and '"uuid"' in x)
+        out, _, _ = self.run_tool(s.write(self.dir / "a", [x for i, x in enumerate(lines) if i != k]))
+        for w in ("PROMPT_A", "REPLY_A", "PROMPT_B", "REPLY_B", "PROMPT_C"):
+            self.assertIn(w, out)
+        self.assertNotIn("PROMPT_X", out)
+        self.assertNotIn("REPLY_X", out)
+
+    def test_deep_subagent_record(self):
+        m = Session()
+        m.prompt("hello")
+        m.reply("hi")
+        path = m.write(self.dir / "a")
+        deep = cur = {}
+        for _ in range(3000):
+            cur["a"] = {}
+            cur = cur["a"]
+        a = Session(side=True)
+        a.prompt("x")
+        a.assistant({"type": "tool_use", "id": "t", "name": "X", "input": deep}, {"type": "text", "text": "the api key: Zq7Lm3Np9Rt5Vx"})
+        sub = path.with_suffix("") / "subagents"
+        sub.mkdir(parents=True)
+        (sub / "agent-a1.jsonl").write_text("\n".join(a.jsonl()) + "\n")
+        _, err, code = self.run_tool(path)
+        self.assertEqual(code, 0, err[-1500:])
+
+    def test_tool_reference_and_document_results(self):
+        s = Session()
+        s.prompt("load tools")
+        s.call("t1", "ToolSearch", {"query": "select:WebFetch"})
+        s._rec("user", {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "tool_reference", "tool_name": "WebFetch"}]}]})
+        s.call("t2", "Read", {"file_path": "/w/spec.pdf"})
+        s._rec("user", {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t2", "content": [{"type": "document", "title": "spec.pdf", "source": {"type": "base64", "media_type": "application/pdf", "data": "x"}}]}]})
+        s.reply("Loaded.")
+        out, _, _ = self.run_tool(s.write(self.dir / "a"), "--tools", "full")
+        self.assertIn("WebFetch", out.split("## Turn 2", 1)[-1])
+        self.assertIn("document attached: spec.pdf", out)
+
+    def test_record_written_again_at_end(self):
+        s = Session()
+        for w in ("AAA", "BBB", "CCC"):
+            s.prompt("prompt " + w)
+            s.reply("reply " + w)
+        lines = s.jsonl()
+        out, err, _ = self.run_tool(s.write(self.dir / "a", lines + [lines[0]]))
+        for w in ("prompt AAA", "prompt BBB", "prompt CCC", "reply CCC"):
+            self.assertIn(w, out)
+
+    def test_two_live_branches_warned(self):
+        s = Session()
+        s.prompt("start here")
+        s.reply("ok")
+        a = b = s.last
+        for i in range(3):
+            s.last = a
+            s.prompt(f"branch A prompt {i}")
+            s.reply(f"A {i}")
+            a = s.last
+            s.last = b
+            s.prompt(f"branch B prompt {i}")
+            s.reply(f"B {i}")
+            b = s.last
+        _, err, _ = self.run_tool(s.write(self.dir / "i"))
+        self.assertIn("another branch", err)
+        r = Session()
+        r.prompt("start here")
+        r.reply("ok")
+        fork = r.last
+        for i in range(3):
+            r.prompt(f"dead {i}")
+            r.reply(f"D {i}")
+        r.last = fork
+        for i in range(3):
+            r.prompt(f"kept {i}")
+            r.reply(f"K {i}")
+        _, err, _ = self.run_tool(r.write(self.dir / "r"))
+        self.assertNotIn("another branch", err)
+
+    def test_byte_order_mark(self):
+        s = Session()
+        s.prompt("the real first prompt")
+        s.reply("ok")
+        s.prompt("second prompt")
+        path = s.write(self.dir / "a")
+        path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+        out, _, _ = self.run_tool(path)
+        self.assertIn('title: "the real first prompt"', out)
+
+
+class Round101(Base):
+    WORDS = ("prompt AAA", "reply AAA", "prompt BBB", "let me look BBB", "file1 file2", "reply BBB", "prompt CCC", "reply CCC")
+
+    def build(self):
+        s = Session()
+        for w in ("AAA", "BBB", "CCC"):
+            s.prompt("prompt " + w)
+            if w == "BBB":
+                s.call("t1", "Bash", {"command": "ls"}, text="let me look BBB")
+                s.result("t1", "file1 file2")
+            s.reply("reply " + w)
+        return s
+
+    def check(self, name, lines, s):
+        out, err, _ = self.run_tool(s.write(self.dir / name, lines), "--tools", "full")
+        body = out[out.find("## Turn 1 "):]
+        at = [body.find(w) for w in self.WORDS]
+        self.assertNotIn(-1, at, name)
+        self.assertEqual(at, sorted(at), name)
+        for w in self.WORDS:
+            self.assertEqual(body.count(w), 1, (name, w))
+        return out, err
+
+    def test_record_written_again_changed(self):
+        s = self.build()
+        lines = s.jsonl()
+        recs = [json.loads(x) for x in lines]
+        idx = [i for i, x in enumerate(lines) if '"uuid"' in x]
+        later = dict(recs[idx[0]], timestamp="2026-01-01T05:00:00.000Z")
+        extra = dict(recs[idx[1]], extra=1)
+        for name, changed in (
+            ("spaces", lines + [json.dumps(recs[idx[2]])]),
+            ("extra", lines + [json.dumps(extra, separators=(",", ":"))]),
+            ("later", lines + [json.dumps(later, separators=(",", ":"))]),
+            ("middle", lines[: idx[4] + 1] + [json.dumps(recs[idx[1]])] + lines[idx[4] + 1 :]),
+            ("middle_prompt", lines[: idx[4] + 1] + [json.dumps(recs[idx[0]])] + lines[idx[4] + 1 :]),
+        ):
+            self.check(name, changed, s)
+
+    def test_text_documents_and_search_results(self):
+        s = Session()
+        s.prompt([{"type": "text", "text": "read this"}, {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "DOCBODY-PROMPT-XYZ"}}])
+        s.call("t1", "mcp__x__get", {"q": "a"})
+        s.result("t1", [
+            {"type": "document", "source": {"type": "content", "content": [{"type": "text", "text": "DOCBODY-RESULT-XYZ"}]}},
+            {"type": "search_result", "title": "T", "source": "S", "content": 5},
+            {"type": "search_result", "title": "T2", "source": "S2", "content": "SR-PLAIN-STRING"},
+            {"type": "search_result", "title": "T3", "source": "S3", "content": [{"type": "text", "text": "SR-LIST-TEXT"}]},
+        ])
+        s.reply("done")
+        out, err, code = self.run_tool(s.write(self.dir / "a"), "--tools", "full")
+        self.assertEqual(code, 0, err[-1500:])
+        for w in ("DOCBODY-PROMPT-XYZ", "DOCBODY-RESULT-XYZ", "SR-PLAIN-STRING", "SR-LIST-TEXT", "done"):
+            self.assertIn(w, out)
+
+    def test_prompt_cut_before_its_text_keeps_attachment(self):
+        doc = {"type": "document", "title": "spec.pdf", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0x"}}
+        for content in ([{"type": "text", "text": "prompt number 1 look at this"}, doc], [doc, {"type": "text", "text": "prompt number 1 look at this"}], [IMG, {"type": "text", "text": "prompt number 1 look at this"}]):
+            s = image_session(content)
+            lines = s.jsonl()
+            line = lines[3]
+            starts = [line.index('"message":{') + 12, line.index('"content":[') + 12, line.index('"content":[') + 30]
+            for cut in starts:
+                out, _, _ = self.run_tool(s.write(self.dir / "c", lines[:3] + [line[:cut]] + lines[4:]))
+                body = out[out.find("REPLY_A"):]
+                note = "document attached: spec.pdf" if content[0] is doc or content[1] is doc else "image attached"
+                self.assertIn("prompt number 1 look at this", body, cut)
+                self.assertIn(note, body, (content[0].get("type"), cut))
+                first = body.find(note) < body.find("prompt number 1 look at this")
+                self.assertEqual(first, content[0].get("type") != "text", (content[0].get("type"), cut))
+
+    def test_mark_on_every_line(self):
+        s = self.build()
+        for name, mark in (("bom", "\ufeff"), ("two", "\ufeff\ufeff"), ("space", " \ufeff")):
+            _, err = self.check(name, [mark + x for x in s.jsonl()], s)
+            self.assertNotIn("damaged", err, name)
+
+
+def series(*turns):
+    """A session of prompts and replies, each reply copied with the next
+    prompt, as Claude Code writes them."""
+    s = Session()
+    last = None
+    for prompt, reply in turns:
+        s.prompt(prompt)
+        if last is not None:
+            s.copy("assistant", [{"type": "text", "text": last}])
+        s.reply(reply)
+        last = reply
+    return s
+
+
+class Round102(Base):
+    def records_with(self, lines, text):
+        found = [i for i, x in enumerate(lines) if '"uuid"' in x and text in x]
+        self.assertTrue(found, text)
+        return found
+
+    def test_repeated_prompt_lost(self):
+        s = series(("PROMPT_A hello there", "REPLY_A hi"), ("continue", "REPLY_B part two"), ("continue", "REPLY_C part three"), ("PROMPT_D ok", "REPLY_D done"))
+        lines = s.jsonl()
+        for k in self.records_with(lines, '"content":"continue"'):
+            out, _, _ = self.run_tool(s.write(self.dir / str(k), [x for i, x in enumerate(lines) if i != k]))
+            body = out[out.find("## Turn 1 "):]
+            self.assertEqual(body.count("continue"), 2, k)
+            self.assertNotIn("hold nothing more", body, k)
+            at = [body.find(w) for w in ("REPLY_A", "REPLY_B", "REPLY_C", "PROMPT_D")]
+            self.assertEqual(at, sorted(at), k)
+
+    def test_repeated_reply_lost(self):
+        s = series(("PROMPT_A hello there", "Done."), ("PROMPT_B again", "Done."), ("PROMPT_C ok", "REPLY_C fin"))
+        lines = s.jsonl()
+        for k in self.records_with(lines, '"text":"Done."'):
+            out, _, _ = self.run_tool(s.write(self.dir / str(k), [x for i, x in enumerate(lines) if i != k]))
+            body = out[out.find("## Turn 1 "):]
+            self.assertEqual(body.count("Done."), 2, k)
+            self.assertNotIn("hold nothing more", body, k)
+
+    def test_repeated_prompt_in_merged_copy(self):
+        s = Session()
+        s.prompt("PROMPT_A hello there")
+        s.reply("REPLY_A hi")
+        s.prompt("PROMPT_B deploy")
+        s.copy("assistant", [{"type": "text", "text": "REPLY_A hi"}])
+        call = s.call("t1", "Bash", {"command": "make deploy"}, "Deploying.")
+        res = s.result("t1", "The user doesn't want to proceed with this tool use. The tool use was rejected.", err=True)
+        s.interrupt()
+        s._rec("user", {"role": "user", "content": "go on now"})
+        s.interrupt()
+        s._rec("user", {"role": "user", "content": "go on now"})
+        s.copy("assistant", call)
+        intr = {"type": "text", "text": "[Request interrupted by user]"}
+        s.copy("user", [res, intr, {"type": "text", "text": "go on now"}, intr, {"type": "text", "text": "go on now"}])
+        s.reply("REPLY_C going")
+        s.prompt("PROMPT_D ok")
+        s.copy("assistant", [{"type": "text", "text": "REPLY_C going"}])
+        s.reply("REPLY_D done")
+        lines = s.jsonl()
+        idx = [i for i, x in enumerate(lines) if ("go on now" in x or "interrupted" in x) and '"uuid"' in x]
+        for k in idx:
+            out, _, _ = self.run_tool(s.write(self.dir / str(k), [x for i, x in enumerate(lines) if i != k]))
+            body = out[out.find("## Turn 1 "):]
+            part = body[body.find("rejected"):body.find("REPLY_C")]
+            self.assertEqual((part.count("go on now"), part.count("[Request interrupted by user]")), (2, 2), k)
+
+    def test_nested_text_in_damaged_prompt(self):
+        doc = {"type": "document", "source": {"type": "content", "content": [{"type": "text", "text": "DOC_INNER_TEXT spec lines"}]}, "title": "spec.md"}
+        search = {"type": "search_result", "source": "https://example.com/doc", "title": "SR_TITLE", "content": [{"type": "text", "text": "SR_INNER one"}]}
+        for name, block in (("doc", doc), ("search", search)):
+            s = series(("PROMPT_A hi", "REPLY_A hello"))
+            s.prompt([block, {"type": "text", "text": "PROMPT_B read it please"}])
+            s.copy("assistant", [{"type": "text", "text": "REPLY_A hello"}])
+            s.reply("REPLY_B read")
+            lines = s.jsonl()
+            k = self.records_with(lines, "PROMPT_B read it")[0]
+            line = lines[k]
+            inner = "DOC_INNER_TEXT" if name == "doc" else "SR_INNER one"
+            for cut in (line.index('"type":"user"'), line.index(inner) + 5, line.index("PROMPT_B") + 8):
+                out, err, _ = self.run_tool(s.write(self.dir / f"{name}{cut}", lines[:k] + [line[:cut]] + lines[k + 1 :]))
+                body = out[out.find("## Turn 1 "):]
+                self.assertEqual(body.count("PROMPT_B read"), 1, (name, cut))
+                self.assertLessEqual(body.count(inner[:8]), 1, (name, cut))
+                self.assertNotIn("lost whole", err, (name, cut))
+
+    WORDS = ("first prompt ALPHA", "reply BRAVO about the linker", "second prompt CHARLIE", "file DELTA", "done ECHO")
+
+    def base(self):
+        s = Session()
+        s.prompt("first prompt ALPHA, please explain the build failure in detail")
+        s.reply("reply BRAVO about the linker: the linker is missing a library path")
+        s.prompt("second prompt CHARLIE")
+        s.copy("assistant", [{"type": "text", "text": "reply BRAVO about the linker: the linker is missing a library path"}])
+        s.call("t1", "Bash", {"command": "ls"})
+        s.result("t1", "file DELTA")
+        s.reply("done ECHO")
+        return s
+
+    def assert_all(self, name, lines, s, also=()):
+        out, err, code = self.run_tool(s.write(self.dir / name, lines), "--tools", "full")
+        self.assertEqual(code, 0, err[-1500:])
+        body = out[out.find("## Turn 1 "):]
+        at = [body.find(w) for w in (*self.WORDS, *also)]
+        self.assertNotIn(-1, at, (name, at))
+        self.assertEqual(at[: len(self.WORDS)], sorted(at[: len(self.WORDS)]), name)
+        return body
+
+    def test_cut_record_written_again_later(self):
+        s = self.base()
+        lines = s.jsonl()
+        k = next(i for i, x in enumerate(lines) if '"uuid"' in x and "reply BRAVO" in x)
+        cut = lines[k][: lines[k].index("the linker is ") + 14]
+        for name, changed in (("end", lines[:k] + [cut] + lines[k + 1 :] + [lines[k]]),
+                              ("after_next", lines[:k] + [cut] + lines[k + 1 : k + 2] + [lines[k]] + lines[k + 2 :])):
+            body = self.assert_all(name, changed, s)
+            self.assertEqual(body.count("reply BRAVO about the linker"), 1, name)
+
+    def test_record_written_again_with_less(self):
+        s = self.base()
+        lines = s.jsonl()
+        recs = [json.loads(x) for x in lines]
+        a1 = next(i for i, x in enumerate(lines) if '"uuid"' in x and "reply BRAVO" in x)
+        u2 = next(i for i, x in enumerate(lines) if '"uuid"' in x and "second prompt CHARLIE" in x)
+        res = next(i for i, x in enumerate(lines) if '"uuid"' in x and "file DELTA" in x)
+        dump = lambda r: json.dumps(r, separators=(",", ":"))
+        empty = dict(recs[a1], message={})
+        nomsg = {k: v for k, v in recs[a1].items() if k != "message"}
+        nocontent = dict(recs[u2], message={"role": "user"})
+        trunc = json.loads(lines[res])
+        trunc["message"]["content"][0]["content"] = ""
+        differ = json.loads(lines[a1])
+        differ["message"]["content"][0]["text"] = "reply FOXTROT different"
+        for name, extra, also in (("empty", empty, ()), ("nomsg", nomsg, ()), ("nocontent", nocontent, ()), ("trunc", trunc, ()), ("differ", differ, ("reply FOXTROT",))):
+            self.assert_all(name, lines + [dump(extra)], s, also)
+
+    def test_record_written_again_elsewhere(self):
+        s = self.base()
+        lines = s.jsonl()
+        recs = [json.loads(x) for x in lines]
+        a1 = next(i for i, x in enumerate(lines) if '"uuid"' in x and "reply BRAVO" in x)
+        last = [r for r in recs if "uuid" in r][-1]["uuid"]
+        reparent = json.loads(lines[a1])
+        reparent.update(parentUuid=last)
+        reparent["message"]["content"][0]["text"] = "reply GOLF"
+        self.assert_all("reparent", lines + [json.dumps(reparent, separators=(",", ":"))], s, ("reply GOLF",))
+
+    def test_search_result_in_prompt(self):
+        s = series(("PROMPT_A hi", "REPLY_A hello"))
+        s.prompt([{"type": "search_result", "source": "https://example.com/doc", "title": "SR_TITLE", "content": [{"type": "text", "text": "SR_INNER one"}]}, {"type": "text", "text": "PROMPT_B with it"}])
+        s.reply("REPLY_B read")
+        out, _, _ = self.run_tool(s.write(self.dir / "a"))
+        for w in ("SR_TITLE", "SR_INNER one", "PROMPT_B with it"):
+            self.assertIn(w, out)
+
+
+def with_subagent(root, drop=(), secret=None):
+    m = Session()
+    m.prompt("research X")
+    call = m.call("tk", "Task", {"description": "look up X", "prompt": "Find X", "subagent_type": "general-purpose"})
+    res = m.result("tk", "X is 42", toolUseResult={"agentId": "a1", "status": "completed"})
+    m.copy("assistant", call)
+    m.copy("user", [res])
+    m.reply("The agent found %s." % (secret or "X is 42"))
+    path = m.write(root)
+    a = Session(side=True)
+    a.prompt("Find X")
+    c1 = a.call("g1", "Grep", {"pattern": "X"}, "Searching.")
+    r1 = a.result("g1", "./.env:DB_PASSWORD=%s" % secret if secret else "x.py:1: X=42")
+    a.copy("assistant", c1)
+    a.copy("user", [r1])
+    c2 = a.call("r1", "Read", {"file_path": "/w/x.py"}, "Found it.")
+    r2 = a.result("r1", "X = 42")
+    a.copy("assistant", c2)
+    a.copy("user", [r2])
+    a.reply("X is 42.")
+    sub = path.with_suffix("") / "subagents"
+    sub.mkdir(parents=True)
+    lines = a.jsonl()
+    (sub / "agent-a1.jsonl").write_text("".join(x + "\n" for i, x in enumerate(lines) if i not in drop))
+    return path, lines
+
+
+class Subagents(Base):
+    def test_loss_in_subagent_warned(self):
+        path, lines = with_subagent(self.dir / "full")
+        _, err, _ = self.run_tool(path, "--subagents")
+        self.assertNotIn("lost whole", err)
+        k = max(i for i, x in enumerate(lines) if '"tool_use_id":"r1"' in x and '"uuid"' in x)
+        path, _ = with_subagent(self.dir / "cut", drop=(k,))
+        _, err, _ = self.run_tool(path, "--subagents")
+        self.assertIn("lost whole from 1 subagent transcript", err)
+
+    def test_secret_found_only_by_subagent(self):
+        path, _ = with_subagent(self.dir / "a", secret="Zq7Lm3Np9Rt5Vx")
+        out, err, _ = self.run_tool(path)
+        self.assertNotIn("Zq7Lm3Np9Rt5Vx", out)
+        self.assertNotIn("were not read", err)
+
+
+class Output(Base):
+    def test_refuses_transcripts(self):
+        s = Session()
+        s.prompt("hello")
+        s.reply("Hi.")
+        src = s.write(self.dir / "r1")
+        sibling = s.write(self.dir / "r1", name="22222222-2222-4222-8222-222222222222")
+        other = self.dir / "d" / "other.jsonl"
+        other.parent.mkdir()
+        other.write_text(src.read_text())
+        before = src.read_text()
+        for target in (sibling, sibling.parent / "new.md", other):
+            _, err, code = export(src, "-o", str(target), home=self.home)
+            self.assertNotEqual(code, 0, target)
+            self.assertIn("Refusing", err)
+        self.assertEqual(sibling.read_text(), before)
+        self.assertEqual(other.read_text(), before)
+        out = self.dir / "d" / "out.md"
+        _, err, code = export(src, "-o", str(out), home=self.home)
+        self.assertEqual(code, 0, err)
+        self.assertIn("Hi.", out.read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()
