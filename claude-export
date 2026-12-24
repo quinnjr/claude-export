@@ -9066,6 +9066,8 @@ class Redactor:
             def item(x: re.Match) -> str:
                 value = x.group(0)
                 core = value.rstrip(".")
+                if re.fullmatch(r"a[0-9a-f]{16}", core):
+                    return value  # (a Claude Code agent's id)
                 if re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", core):
                     if not re.search(r"(?i)(?:api|access|secret|auth)[ _-]?keys|tokens", m.group(0)) or re.search(r"(?i)[_-]?id[\"']?[ \t]*[:=][ \t]*[\"']?$", x.string[max(0, x.start() - 12) : x.start()]):
                         return value

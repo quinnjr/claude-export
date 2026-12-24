@@ -108,7 +108,8 @@ class Round100Secrets(unittest.TestCase):
                      ('SECRET_KEY_BASE = os.environ.get("SKB", "%s")', "a8f9d7e6c5b4a3f2e1d0"), ("Recovery codes:\n%s  7d1e-0a3f", "4f8a-2b9c"),
                      ("keys:\n- %s\n- 9f8e7d6c5b4a3210", "0a1b2c3d4e5f6789"), ("$ echo admin:Hunter22pw | base64\n%s", "YWRtaW46SHVudGVyMjJwdwo=")):
             self.assertNotIn(v, masked(t % v), t)
-        for t in ("ssh host 'docker pull node:20-alpine@sha256:abc'", "$ echo hello | base64\naGVsbG8K", "keys: ctrl, alt, shift", "monkeys: 0a1b2c3d4e5f6789"):
+        for t in ("ssh host 'docker pull node:20-alpine@sha256:abc'", "$ echo hello | base64\naGVsbG8K", "keys: ctrl, alt, shift", "monkeys: 0a1b2c3d4e5f6789",
+                  "keys:\n- a60ddfb4bb64e3456\n- aa0f717e55d145d4b"):
             self.assertEqual(masked(t), t, t)
 
     def test_punctuation_kept(self):
