@@ -249,6 +249,51 @@ class Round100(Base):
         self.assertIn('title: "the real first prompt"', out)
 
 
+class Round101(Base):
+    WORDS = ("prompt AAA", "reply AAA", "prompt BBB", "let me look BBB", "file1 file2", "reply BBB", "prompt CCC", "reply CCC")
+
+    def build(self):
+        s = Session()
+        for w in ("AAA", "BBB", "CCC"):
+            s.prompt("prompt " + w)
+            if w == "BBB":
+                s.call("t1", "Bash", {"command": "ls"}, text="let me look BBB")
+                s.result("t1", "file1 file2")
+            s.reply("reply " + w)
+        return s
+
+    def check(self, name, lines, s):
+        out, err, _ = self.run_tool(s.write(self.dir / name, lines), "--tools", "full")
+        body = out[out.find("## Turn 1 "):]
+        at = [body.find(w) for w in self.WORDS]
+        self.assertNotIn(-1, at, name)
+        self.assertEqual(at, sorted(at), name)
+        for w in self.WORDS:
+            self.assertEqual(body.count(w), 1, (name, w))
+        return out, err
+
+    def test_record_written_again_changed(self):
+        s = self.build()
+        lines = s.jsonl()
+        recs = [json.loads(x) for x in lines]
+        idx = [i for i, x in enumerate(lines) if '"uuid"' in x]
+        later = dict(recs[idx[0]], timestamp="2026-01-01T05:00:00.000Z")
+        extra = dict(recs[idx[1]], extra=1)
+        for name, changed in (
+            ("spaces", lines + [json.dumps(recs[idx[2]])]),
+            ("extra", lines + [json.dumps(extra, separators=(",", ":"))]),
+            ("later", lines + [json.dumps(later, separators=(",", ":"))]),
+            ("middle", lines[: idx[4] + 1] + [json.dumps(recs[idx[1]])] + lines[idx[4] + 1 :]),
+            ("middle_prompt", lines[: idx[4] + 1] + [json.dumps(recs[idx[0]])] + lines[idx[4] + 1 :]),
+        ):
+            self.check(name, changed, s)
+
+    def test_mark_on_every_line(self):
+        s = self.build()
+        _, err = self.check("bom", ["\ufeff" + x for x in s.jsonl()], s)
+        self.assertNotIn("damaged", err)
+
+
 def with_subagent(root, drop=(), secret=None):
     m = Session()
     m.prompt("research X")

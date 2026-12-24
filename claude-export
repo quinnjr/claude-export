@@ -204,6 +204,7 @@ def summarize_session(profile: str, path: Path) -> SessionInfo:
     given = ""
     with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
         for i, line in enumerate(fh):
+            line = line[1:] if line.startswith("\ufeff") else line  # (a byte-order mark: no part of the record)
             if i >= HEAD_LINES:
                 break
             if '"cwd"' not in line and '-title"' not in line and '"summary"' not in line:
@@ -1172,6 +1173,7 @@ def _lost_batch_calls(path: Path, records: list[dict], batches: list[list[str]])
     results: dict[str, dict] = {}
     with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
         for line in fh:
+            line = line[1:] if line.startswith("\ufeff") else line  # (a byte-order mark: no part of the record)
             if line.startswith(BLOB_START) and '"tool_result"' in line and any(c in line for c in lost):
                 msg = (_loads(line) or {}).get("message")
                 for b in msg["content"] if isinstance(msg, dict) and isinstance(msg.get("content"), list) else ():
@@ -1221,9 +1223,11 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
     (`earlier_session`), and the background tasks that `ended`."""
     records = []
     batches: list[list[str]] = []  # (the calls of each message the copies hold with several)
+    first_at: dict[str, dict] = {}  # (each record as first written, by uuid)
     written: dict[str, bytes] = {}  # (a digest of each record's line, by uuid: the same record written again adds nothing)
     with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
         for number, line in enumerate(fh):
+            line = line[1:] if line.startswith("\ufeff") else line  # (a byte-order mark: no part of the record)
             if line.startswith(BLOB_START) and '"role":"assistant"' in line[:400] and line.count('"type":"tool_use"') > 1:
                 batches.append(re.findall(r'"type":"tool_use","id":"([\w-]{1,80})"', line))
             glued = line.find(BLOB_START, 1, 40) if line.startswith("{") else -1
@@ -1263,6 +1267,19 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
                 digest = hashlib.blake2b(line.encode("utf-8", "surrogatepass"), digest_size=16).digest()
                 if written.get(d["uuid"]) == digest:
                     continue  # (a record written again, word for word)
+                first = first_at.get(d["uuid"])
+                if first is not None and first.get("type") == d.get("type") and first.get("parentUuid") == d.get("parentUuid") and isinstance(d.get("message", {}), dict):
+                    # (the same record written again, changed: it stays where
+                    # it was first written, as the later copy has it)
+                    keep_line = first["_line"]
+                    first.clear()
+                    first.update(d)
+                    msg = first.get("message")
+                    if msg:
+                        tidy_message(msg)
+                    first["_line"] = keep_line
+                    written[d["uuid"]] = digest
+                    continue
                 written.setdefault(d["uuid"], digest)
             if isinstance(d, dict):
                 msg = d.get("message")
@@ -1272,6 +1289,8 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
                     tidy_message(msg)
                 d["_line"] = number
                 records.append(d)
+                if isinstance(d.get("uuid"), str):
+                    first_at.setdefault(d["uuid"], d)
             else:
                 # A cut-off record can share its line with a complete one.
                 if links is not None:
@@ -3022,6 +3041,7 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
     try:
         with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
             for number, line in enumerate(fh):
+                line = line[1:] if line.startswith("\ufeff") else line  # (a byte-order mark: no part of the record)
                 if not line.startswith(BLOB_START):
                     glued = line.find(BLOB_START, 1)  # (after a record cut off mid-write)
                     if glued < 0:
@@ -5596,6 +5616,7 @@ def derived_from(session: Path) -> tuple[str, str]:
     try:
         with session.open("r", encoding="utf-8-sig", errors="replace") as fh:
             for line in fh:
+                line = line[1:] if line.startswith("\ufeff") else line  # (a byte-order mark: no part of the record)
                 if line.startswith('{"type":"derived-from"'):
                     link = _loads(line)
                     for e in reversed(link.get("sessions") or []) if isinstance(link, dict) and isinstance(link.get("sessions"), list) else []:
@@ -5625,6 +5646,7 @@ def inherited_until(session: Path, chain: list[dict], links: dict) -> str:
         try:
             with f.open("r", encoding="utf-8-sig", errors="replace") as fh:
                 for line in fh:
+                    line = line[1:] if line.startswith("\ufeff") else line  # (a byte-order mark: no part of the record)
                     uuids.update(re.findall(r'"uuid":"([\w-]{8,64})"', line))  # (after the message: the whole line)
         except OSError:
             continue
@@ -8037,13 +8059,30 @@ SECRET_WRITE_RE = re.compile(
 
 
 # `echo -n 'user:X' | base64`: the password of a Basic credential being encoded
+SETTING_WORDS = frozenset(
+    "region zone name names id ids arn path paths dir file files url uri host hosts port endpoint version mode type kind format enabled disabled enable "
+    "length size timeout ttl expiry expires prefix suffix bucket table project account algorithm algo provider backend store manager count".split()
+)
+
+
+def names_setting(name: str) -> bool:
+    """A name ending in a word for an ordinary setting (`SECRET_REGION`,
+    `token_ttl`): what it holds is no secret."""
+    words = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+", name or "")
+    return bool(words) and words[-1].lower() in SETTING_WORDS
+
+
 # (`PASSWORD = os.environ.get("X", "fallback")`: the default written in the code)
 ENV_FALLBACK_RE = re.compile(
-    r"(?P<name>\b[\w.]*(?i:pass(?:word|wd)?|pwd|secret|token|api_?key|private_?key|credential)\w*)[\"']?[ \t]*(?::[ \t]*\w+[ \t]*)?=[ \t]*"
+    r"(?P<name>\b[\w.]*(?i:pass(?:word|wd)?|pwd|secret|token|api_?key|private_?key|credentials?)(?i:_?(?:key|value|str|string))?)(?!\w)[\"']?[ \t]*(?::[ \t]*\w+[ \t]*)?=[ \t]*"
     r"(?:os\.)?(?:environ\.get|getenv)\([ \t]*[\"'][^\"'\n]{1,80}[\"'][ \t]*,[ \t]*(?P<q>[\"'])(?P<value>[^\"'\n]{4,200})(?P=q)"
 )
 # (`hunter2 is my password`: the value, then what it is)
-MY_PASSWORD_RE = re.compile(r"(?<![\w`'\"$-])([^\s`'\"]{6,64}) (?:is|was) (?:my|the|our|his|her|their|your) (?:\w+ )?password\b", re.I)
+MY_PASSWORD_RE = re.compile(
+    r"(?<![\w`'\"$-])[(\[]?([^\s`'\"(\[]{5,63}[^\s`'\",:;)\]])[,:;)\]]? (?:is|was) (?:my|the|our|his|her|their|your) (?:\w+ )?password"
+    r"(?=[ \t]*(?:[.,;:!?)]|$|\n|[ \t](?:for|on|to|at|of|in|now|again|here|too)\b))",  # (the password itself, not a feature named after it)
+    re.I,
+)
 # (`ssh user:password@host`: a password in a command's user part, no scheme)
 SSH_USERINFO_RE = re.compile(r"\b(?:ssh|sftp|scp|rsync|ftp|lftp|telnet|sshpass)\b[^\n|;&]{0,80}?[ \t][\w.-]{1,40}:([^\s@/:]{3,128})@[\w.-]+")
 BASIC_ENCODED_RE = re.compile(r"\b(?:echo|printf)\b[^\n|;&]{0,200}?[\"']?[\w.@+-]{1,60}:([^\s\"'$`][^\s\"']{3,99})[\"']?[ \t]*\|[ \t]*base64\b(?![^\n|;&]*[ \t]-(?:d|-decode|D)\b)")
@@ -8890,7 +8929,7 @@ class Redactor:
         if ("environ" in text or "getenv" in text) and ENV_FALLBACK_RE.search(text):
             def fallback(m: re.Match) -> str:
                 value = m.group("value")
-                if MASK in value or not should_mask(secret_kind(m.group("name")), m.group("name"), value, "quoted"):
+                if MASK in value or names_setting(m.group("name")) or not should_mask(secret_kind(m.group("name")), m.group("name"), value, "quoted"):
                     return m.group(0)
                 self.remember(value, password=secret_kind(m.group("name")) == "password")
                 self.count += 1
@@ -8903,11 +8942,13 @@ class Redactor:
                     return m.group(0)
                 self.remember(value, password=True)
                 self.count += 1
-                return MASK + m.group(0)[len(value) :]
+                return m.group(0)[: m.start(1) - m.start()] + MASK + m.group(0)[m.end(1) - m.start() :]
             text = MY_PASSWORD_RE.sub(mine, text)
         if "@" in text and SSH_USERINFO_RE.search(text):
             def userinfo(m: re.Match) -> str:
                 value = m.group(1)
+                if value.isalpha() and value.islower():
+                    return m.group(0)  # (a word: a path, as scp's `host:releases@latest`)
                 if MASK in value or not should_mask("password", "password", value, "quoted"):
                     return m.group(0)
                 self.remember(value, password=True)
@@ -9801,6 +9842,8 @@ class Redactor:
 
         def mask_fallback(m: re.Match) -> str:
             name, value = m.group(2) or m.group(3) or m.group(4), m.group(5)
+            if names_setting(name):
+                return m.group(0)
             if not should_mask(secret_kind(name), name, value, "quoted"):
                 return m.group(0)
             self.remember(value, password=secret_kind(name) == "password")
@@ -10408,6 +10451,7 @@ def _first_timestamp(path: Path) -> str:
     try:
         with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
             for line in fh:
+                line = line[1:] if line.startswith("\ufeff") else line  # (a byte-order mark: no part of the record)
                 d = _loads(line)
                 if isinstance(d, dict) and isinstance(d.get("timestamp"), str):
                     return d["timestamp"]

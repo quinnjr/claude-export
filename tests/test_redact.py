@@ -60,6 +60,8 @@ class Masked(unittest.TestCase):
     def test_hex_key_list_items(self):
         for _ in range(200):
             key, h = "Kk8zLm3P" + rand(8), secrets.token_hex(8)
+            while h.isdigit():
+                h = secrets.token_hex(8)  # (digits only: a number, kept, as in Kept)
             out = masked("API keys for staging: %s, %s" % (key, h))
             self.assertNotIn(key, out)
             self.assertNotIn(h, out)
@@ -101,7 +103,14 @@ class Round100Secrets(unittest.TestCase):
         out = masked("HRKU-aB3dE5gH7jK9mN1pQ3sT5vX7zB9dF1h\nnpm_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789")
         self.assertNotIn(ce.MASK + ce.MASK, out)
 
+    def test_punctuation_kept(self):
+        self.assertEqual(masked("(Xk9mPq2rT7vL) is my password"), "(%s) is my password" % ce.MASK)
+        self.assertEqual(masked("Xk9mPq2rT7vL, is my password"), "%s, is my password" % ce.MASK)
+
     def test_kept(self):
+        for t in ("OAuth2 is the password grant type", "bcrypt12 was the password algorithm", "python3 is the password checker script we run",
+                  'secret_manager_region = os.getenv("SECRET_REGION", "us-east-1")', "rsync -av src/ remote:backups@host", "scp build.tar web:releases@latest"):
+            self.assertEqual(masked(t), t, t)
         for t in ('HOST = os.environ.get("HOST", "localhost")', 'PASSWORD = os.environ.get("PW", "")', "this is my password manager",
                   "that is the password field", "ssh git@github.com", "see user:group@host for docs", "The token is the password"):
             self.assertEqual(masked(t), t, t)
