@@ -88,6 +88,167 @@ class Rebuilt(Base):
         self.assertNotIn("could not be read", out)
 
 
+class Rewind(Base):
+    def test_cut_reply_is_not_a_rewind(self):
+        """A reply cut in half, its copy lost, and an earlier reply lost:
+        the turns between are kept (not taken for an abandoned branch)."""
+        s = Session()
+        prev = None
+        for i in range(6):
+            s.prompt(f"prompt number {i} please")
+            if prev:
+                s.copy("assistant", prev)
+            prev = s.reply(f"Done {i}.")
+        lines = []
+        for x in s.jsonl():
+            d = json.loads(x)
+            text = json.dumps(d.get("message", {}))
+            blob = d["type"] == "api-request-blob"
+            if "Done 1." in text and not blob:
+                continue
+            if "Done 4." in text and blob:
+                continue
+            lines.append(x[: len(x) // 2] if "Done 4." in text else x)
+        out, _, _ = self.run_tool(s.write(self.dir / "a", lines))
+        for i in range(6):
+            self.assertIn(f"prompt number {i} please", out)
+        for i in (0, 1, 2, 3, 5):
+            self.assertIn(f"Done {i}.", out)
+
+
+IMG = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"}}
+
+
+def image_session(content):
+    s = Session()
+    s.prompt("PROMPT_A fix the login bug")
+    s.reply("REPLY_A Looking.")
+    s.prompt(content)
+    s.copy("assistant", [{"type": "text", "text": "REPLY_A Looking."}])
+    s.reply("REPLY_B I see the error.")
+    s.prompt("PROMPT_C ok")
+    s.copy("assistant", [{"type": "text", "text": "REPLY_B I see the error."}])
+    s.reply("REPLY_C done")
+    return s
+
+
+class Round100(Base):
+    def test_image_notes_in_gaps(self):
+        text = {"type": "text", "text": "PROMPT_B see this screenshot"}
+        for name, content, cut in (("cut in image", [IMG, text], 160), ("text then image lost", [text, IMG], None), ("image only lost", [IMG], None)):
+            s = image_session(content)
+            lines = s.jsonl()
+            lines = lines[:3] + ([lines[3][:cut]] if cut else []) + lines[4:]
+            out, _, _ = self.run_tool(s.write(self.dir / name.replace(" ", "_"), lines))
+            body = out[out.find("REPLY_A"):]
+            self.assertIn("_[image attached]_", body, name)
+            self.assertLess(body.find("_[image attached]_"), body.find("REPLY_B"), name)
+            if any(b.get("type") == "text" for b in content):
+                self.assertIn("PROMPT_B see this screenshot", body, name)
+
+    def test_rewind_then_lost_prompt(self):
+        s = Session()
+        s.prompt("PROMPT_A start")
+        s.reply("REPLY_A one")
+        fork = s.last
+        s.prompt("PROMPT_X abandoned")
+        s.copy("assistant", [{"type": "text", "text": "REPLY_A one"}])
+        s.reply("REPLY_X abandoned reply")
+        s.last = fork
+        s.prompt("PROMPT_B instead")
+        s.reply("REPLY_B two")
+        s.prompt("PROMPT_C ok")
+        s.copy("assistant", [{"type": "text", "text": "REPLY_B two"}])
+        s.reply("REPLY_C done")
+        lines = s.jsonl()
+        k = next(i for i, x in enumerate(lines) if "PROMPT_B" in x and '"uuid"' in x)
+        out, _, _ = self.run_tool(s.write(self.dir / "a", [x for i, x in enumerate(lines) if i != k]))
+        for w in ("PROMPT_A", "REPLY_A", "PROMPT_B", "REPLY_B", "PROMPT_C"):
+            self.assertIn(w, out)
+        self.assertNotIn("PROMPT_X", out)
+        self.assertNotIn("REPLY_X", out)
+
+    def test_deep_subagent_record(self):
+        m = Session()
+        m.prompt("hello")
+        m.reply("hi")
+        path = m.write(self.dir / "a")
+        deep = cur = {}
+        for _ in range(3000):
+            cur["a"] = {}
+            cur = cur["a"]
+        a = Session(side=True)
+        a.prompt("x")
+        a.assistant({"type": "tool_use", "id": "t", "name": "X", "input": deep}, {"type": "text", "text": "the api key: Zq7Lm3Np9Rt5Vx"})
+        sub = path.with_suffix("") / "subagents"
+        sub.mkdir(parents=True)
+        (sub / "agent-a1.jsonl").write_text("\n".join(a.jsonl()) + "\n")
+        _, err, code = self.run_tool(path)
+        self.assertEqual(code, 0, err[-1500:])
+
+    def test_tool_reference_and_document_results(self):
+        s = Session()
+        s.prompt("load tools")
+        s.call("t1", "ToolSearch", {"query": "select:WebFetch"})
+        s._rec("user", {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "tool_reference", "tool_name": "WebFetch"}]}]})
+        s.call("t2", "Read", {"file_path": "/w/spec.pdf"})
+        s._rec("user", {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t2", "content": [{"type": "document", "title": "spec.pdf", "source": {"type": "base64", "media_type": "application/pdf", "data": "x"}}]}]})
+        s.reply("Loaded.")
+        out, _, _ = self.run_tool(s.write(self.dir / "a"), "--tools", "full")
+        self.assertIn("WebFetch", out.split("## Turn 2", 1)[-1])
+        self.assertIn("document attached: spec.pdf", out)
+
+    def test_record_written_again_at_end(self):
+        s = Session()
+        for w in ("AAA", "BBB", "CCC"):
+            s.prompt("prompt " + w)
+            s.reply("reply " + w)
+        lines = s.jsonl()
+        out, err, _ = self.run_tool(s.write(self.dir / "a", lines + [lines[0]]))
+        for w in ("prompt AAA", "prompt BBB", "prompt CCC", "reply CCC"):
+            self.assertIn(w, out)
+
+    def test_two_live_branches_warned(self):
+        s = Session()
+        s.prompt("start here")
+        s.reply("ok")
+        a = b = s.last
+        for i in range(3):
+            s.last = a
+            s.prompt(f"branch A prompt {i}")
+            s.reply(f"A {i}")
+            a = s.last
+            s.last = b
+            s.prompt(f"branch B prompt {i}")
+            s.reply(f"B {i}")
+            b = s.last
+        _, err, _ = self.run_tool(s.write(self.dir / "i"))
+        self.assertIn("another branch", err)
+        r = Session()
+        r.prompt("start here")
+        r.reply("ok")
+        fork = r.last
+        for i in range(3):
+            r.prompt(f"dead {i}")
+            r.reply(f"D {i}")
+        r.last = fork
+        for i in range(3):
+            r.prompt(f"kept {i}")
+            r.reply(f"K {i}")
+        _, err, _ = self.run_tool(r.write(self.dir / "r"))
+        self.assertNotIn("another branch", err)
+
+    def test_byte_order_mark(self):
+        s = Session()
+        s.prompt("the real first prompt")
+        s.reply("ok")
+        s.prompt("second prompt")
+        path = s.write(self.dir / "a")
+        path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+        out, _, _ = self.run_tool(path)
+        self.assertIn('title: "the real first prompt"', out)
+
+
 def with_subagent(root, drop=(), secret=None):
     m = Session()
     m.prompt("research X")

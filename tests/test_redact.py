@@ -91,6 +91,22 @@ class NotLearnedUnshown(unittest.TestCase):
                 self.assertEqual(r.echo("see " + word + " here"), "see " + word + " here", (text, word))
 
 
+class Round100Secrets(unittest.TestCase):
+    def test_forms(self):
+        for t, v in (('PASSWORD = os.environ.get("X", "%s")', "fallbackSecret99!"), ('api_key: str = os.getenv("K", "%s")', "Zq7Lm3Np9Rt5Vx"),
+                     ("%s is my password", "hunter2"), ("ssh user:%s@host", "Pa$$w0rd"), ("scp -P 22 deploy:%s@10.0.0.5:/tmp/x .", "Xk9mQ2vL")):
+            self.assertNotIn(v, masked(t % v), t)
+
+    def test_no_doubled_masks(self):
+        out = masked("HRKU-aB3dE5gH7jK9mN1pQ3sT5vX7zB9dF1h\nnpm_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789")
+        self.assertNotIn(ce.MASK + ce.MASK, out)
+
+    def test_kept(self):
+        for t in ('HOST = os.environ.get("HOST", "localhost")', 'PASSWORD = os.environ.get("PW", "")', "this is my password manager",
+                  "that is the password field", "ssh git@github.com", "see user:group@host for docs", "The token is the password"):
+            self.assertEqual(masked(t), t, t)
+
+
 class Kept(unittest.TestCase):
     def test_unchanged(self):
         for t in (

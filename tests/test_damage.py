@@ -50,9 +50,10 @@ class Damage(unittest.TestCase):
                     where = f"{name}: record {i} {'lost' if cut is None else f'cut at {cut}'}"
                     self.assertEqual(code, 0, where + "\n" + err[-2000:])
                     self.assertNotIn("Traceback", err, where)
+                    body = out[out.find("## Turn 1 "):] if "## Turn 1 " in out else out
                     for p in PROMPTS:
-                        if any(p in json.dumps(json.loads(x)) for x in lines if x.startswith("{")) and p not in out:
-                            self.assertIn("⚠️", out, f"{where}: {p!r} gone without a note")
+                        if any(p in json.dumps(json.loads(x)) for x in lines if x.startswith("{")) and p not in body:
+                            self.assertIn("⚠️", body, f"{where}: {p!r} gone without a note")
 
     def test_interrupted_twice(self):
         s = interrupted_twice()
@@ -73,6 +74,72 @@ class Damage(unittest.TestCase):
             return path
 
         self.check("subagent", sub_lines, path_for, ("--subagents",))
+
+
+def tool_turns(prompt_first: bool, n: int = 4):
+    """Tool-using turns; a reply's copy is first sent with the next prompt,
+    written before or after that prompt's copy (files differ)."""
+    s = Session()
+    prev = None
+    for i in range(n):
+        s._rec("user", {"role": "user", "content": f"prompt number {i} please run things"}, promptId="p")
+        mine = [{"type": "text", "text": f"prompt number {i} please run things"}]
+        if prev and not prompt_first:
+            s.copy("assistant", prev)
+        s.copy("user", mine)
+        if prev and prompt_first:
+            s.copy("assistant", prev)
+        call = s.call(f"t{i}", "Bash", {"command": f"ls /w/{i}"}, "Running.")
+        res = s.result(f"t{i}", "\n".join(f"line {j} " + "x" * 40 for j in range(10)))
+        s.copy("assistant", call)
+        s.copy("user", [res])
+        prev = s.reply(f"Done {i}.")
+    s._rec("user", {"role": "user", "content": "final prompt"}, promptId="p")
+    if not prompt_first:
+        s.copy("assistant", prev)
+    s.copy("user", [{"type": "text", "text": "final prompt"}])
+    if prompt_first:
+        s.copy("assistant", prev)
+    return s
+
+
+class Order(unittest.TestCase):
+    """Two damages at once, one of them a lost prompt: every prompt and
+    reply shows, in order, or the export says records are missing there."""
+
+    def run_case(self, s, lines, tmp, where):
+        out, err, code = export(s.write(tmp, lines), "-o", "-", "--tools", "summary", home=tmp / "home")
+        self.assertEqual(code, 0, where + err[-1500:])
+        want = [x for i in range(4) for x in (f"prompt number {i} please run things", f"Done {i}.")] + ["final prompt"]
+        body = out[out.find("## Turn 1 "):]
+        at = [body.find(w) for w in want]
+        shown = [p for p in at if p >= 0]
+        self.assertEqual(shown, sorted(shown), where + ": out of order")
+        if len(shown) < len(want):
+            self.assertIn("⚠️", body, where + ": lost without a note")
+        return out
+
+    def test_pairs(self):
+        for prompt_first in (False, True):
+            s = tool_turns(prompt_first)
+            lines = s.jsonl()
+            prompts = [i for i, x in enumerate(lines) if '"type":"user"' in x and "please run things" in x and '"uuid"' in x]
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp = Path(tmp)
+                for p in prompts:
+                    for j in range(len(lines)):
+                        for how in ("lost", "cut"):
+                            if j == p:
+                                continue
+                            damaged = list(lines)
+                            if how == "cut":
+                                damaged[j] = damaged[j][: len(damaged[j]) // 2]
+                            damaged = [x for k, x in enumerate(damaged) if k != p and not (how == "lost" and k == j)]
+                            where = f"prompt_first={prompt_first} prompt record {p} lost, record {j} {how}"
+                            out = self.run_case(s, damaged, tmp, where)
+                            text = json.loads(lines[p])["message"]["content"]
+                            if not lines[j].startswith('{"type":"api-request-blob"'):
+                                self.assertIn(text, out, where + ": prompt not rebuilt from its intact copy")
 
 
 if __name__ == "__main__":
