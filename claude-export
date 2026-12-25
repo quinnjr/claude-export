@@ -1747,7 +1747,11 @@ def gap_edges(records: list[dict], i: int, keys, pos: dict, start: int | None = 
         if unique:
             lo = max(pos[k][0] for k in unique)
             if texts:  # the first sending of that text after it (near it: the copies may lack it)
-                later = [p for k in texts for p in pos[k] if p >= lo and clear(after_pos, lo, p)]
+                # (an interruption, said the same each time: not past a copy of
+                # Claude's words, after which it is a later one's sending)
+                generic = all(k[0] == "user" and k[1].startswith("[Request interrupted") for k in texts)
+                said_pos = sorted(p for k, ps in pos.items() if isinstance(k, tuple) and k and k[0] == "assistant" for p in ps) if generic else []
+                later = [p for k in texts for p in pos[k] if p >= lo and clear(after_pos, lo, p) and clear(said_pos, lo, p)]
                 lo = min(later) if later else lo
             break
         if ks:
@@ -2142,6 +2146,11 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
         ks = [k for k in keys_of[id(r)] if k in pos] if main(r) else []
         if ks and not all(k[0] == "user" and k[1].startswith("[Request interrupted") for k in ks):
             break
+        if ks and copy_lines and isinstance(r.get("_line"), int) and any(
+            copy_lines.get(id(copies[c][1]), -1) > r["_line"] and any(x[0] == "user" and plain_prompt(x) and x not in held for x in _message_keys(*copies[c]))
+            for k in ks for c in pos[k]
+        ):
+            break  # (sent after it was recorded, with a prompt the file lost)
         if ks:
             never_sent.add(id(r))
             for k in ks:
@@ -2392,6 +2401,11 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
             main(records[j]) and any(k in pos for k in keys_of[id(records[j])]) for j in range(i)
         ):
             lo = -1  # (no message before the gap has a copy, the first prompt's lost with it: what is copied before its far edge lies in it)
+        if hi is None and lo is not None and main(orphan) and id(orphan) not in never_sent and isinstance(orphan.get("_line"), int) and (ks := keys_of.get(id(orphan), set())) and all(k[0] == "user" and k[1].startswith("[Request interrupted") for k in ks):
+            # (an interruption, whose text says nothing of where: its copy
+            # is the one after it sent with a prompt the file lost)
+            hi = min((c for k in ks for c in pos.get(k, ()) if c > lo and copy_lines.get(id(copies[c][1]), -1) > orphan["_line"]
+                      and any(x[0] == "user" and plain_prompt(x) and x not in held for x in _message_keys(*copies[c]))), default=None)
         # (a call or result no copy holds: nothing said after it was copied)
         unsent = next((n for n in range(i, len(records)) if main(records[n]) and any(k[0] in ("call", "result") and k not in pos for k in keys_of[id(records[n])])), len(records))
         if hi is None and lo is not None and not any(
@@ -2625,6 +2639,8 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                     and copy_lines.get(id(blocks), -1) > max((x.get("_line", -1) for x in records[i:] if main(x)), default=1 << 62)
                     and any(main(x) and x.get("type") == "user" for x in records[i:])
                     and not _message_keys(role, blocks) & {key for x in records[i:] for key in keys_of[id(x)]}
+                    # (unless a prompt no record holds is copied after it here: it was said before that one)
+                    and not any(copies[c][0] == "user" and any(plain_prompt(x) and x not in present for x in _message_keys(*copies[c])) for c in range(k + 1, hi + 1))
                 ):
                     continue  # (written after the file's last record: lost at the end, not here)
                 if k == hi and not (open_end and k == lo):
@@ -3071,6 +3087,32 @@ def _copy_sig(role: str, blocks: list) -> tuple:
     return role, json.dumps(said or blocks, sort_keys=True)
 
 
+def _calls_first(copies: list, lines: dict[int, int]) -> list:
+    """A file that writes the next user message's copy before the copy of
+    Claude's message it answers writes a call's result (with what was sent
+    merged after it) before the call: a result never comes first, so the
+    call goes back before the message that holds its result."""
+    out = list(copies)
+    k = 1
+    while k < len(out):
+        role, blocks = out[k]
+        ids = {b.get("id") for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"} if role == "assistant" else set()
+        if not ids:
+            k += 1
+            continue
+        line = lines.get(id(out[k - 1][1]), -1)
+        j = k - 1
+        while j > 0 and out[j - 1][0] == "user" and line >= 0 and lines.get(id(out[j - 1][1]), -2) == line:
+            j -= 1  # (the parts of one merged message)
+        answers = out[j][0] == "user" and line >= 0 and all(r == "user" for r, _ in out[j:k]) and any(
+            isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id") in ids for b in out[j][1]
+        )
+        if answers and not any(isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id") in ids for _, earlier in out[:j] for b in earlier):
+            out.insert(j, out.pop(k))
+        k += 1
+    return out
+
+
 def _split_merged(copies: list, lines: dict[int, int]) -> list:
     """Claude Code sends user messages with no reply between them as one:
     after an interruption, what was sent before comes again in front of it
@@ -3281,14 +3323,33 @@ def _reply_first(copies: list, lines: dict[int, int], records: list[dict], order
         # copy whose record the file holds, the next prompt's copy just
         # before it, or the next prompt's record just after it)
         on_line = collections.Counter(lines.get(id(blocks), -1) for _, blocks in copies)
-        copy_role = {lines.get(id(blocks), -1): role for role, blocks in copies if on_line[lines.get(id(blocks), -1)] == 1}
+        # (a line's role, when every copy on it has it: a merged copy split
+        # into parts is still one prompt's copy)
+        roles_on: dict = {}
+        for role, blocks in copies:
+            roles_on.setdefault(lines.get(id(blocks), -1), set()).add(role)
+        copy_role = {at: next(iter(rs)) for at, rs in roles_on.items() if len(rs) == 1}
+        last_line = max([r["_line"] for r in records if isinstance(r.get("_line"), int)] + list(on_line), default=-1)
         prompt_parent = {r["_line"]: r.get("parentUuid") for r in records if r.get("type") == "user" and not only_results(r) and isinstance(r.get("_line"), int)}
         for k, (role, blocks) in enumerate(copies):
             line = lines.get(id(blocks), -1)
             if role != "assistant" or line < 0 or on_line[line] != 1 or not any(isinstance(b, dict) and b.get("type") == "text" for b in blocks) or any(isinstance(b, dict) and b.get("type") in ("tool_use", "tool_result") for b in blocks):
                 continue
             said = [x for x in _message_keys(role, blocks) if x[0] == "assistant"]
-            if len(said) != 1 or record_of(said[0], k, reply_lines, said_at) is None:
+            if len(said) != 1:
+                continue
+            if record_of(said[0], k, reply_lines, said_at) is None:
+                # (its record lost too: the prompt's copy and this one written
+                # together, then Claude's next reply recorded; that reply
+                # answers the prompt, so this one was sent with it, after it)
+                if copy_role.get(line - 1) == "user" and line + 1 in by_line_rec:
+                    after += 1
+                elif copy_role.get(line + 1) == "user" and line + 2 in by_line_rec:
+                    before += 1
+                elif line == last_line and copy_role.get(line - 1) == "user":
+                    # (the file's last line: had the prompt come after it, its
+                    # copy would be written right after the reply's)
+                    after += 1
                 continue
             if copy_role.get(line - 1) == "user":
                 after += 1
@@ -3298,18 +3359,29 @@ def _reply_first(copies: list, lines: dict[int, int], records: list[dict], order
     if order is not None:
         order["prompt_first"] = prompt_first if after != before else None
 
+    said_before_first = [r["_line"] for r in records if r.get("type") in ("user", "assistant") and not r.get("isSidechain") and not only_results(r) and isinstance(r.get("_line"), int)]
     out = list(copies)
     for k in range(1, len(out)):
         found = pair(k)
         if found is None:
             continue
         asked, said = found
-        if held(asked, k - 1):
-            continue
         said_line = record_of(said, k, reply_lines, said_at)
+        if held(asked, k - 1):
+            # (a reply whose record is lost, or recorded before the prompt
+            # was: in a file that writes the prompt first, the one before it)
+            written = lines.get(id(copies[k - 1][1]), 1 << 62)
+            typed_at = max((at for x in asked for at in typed.get(x, ()) if at < written), default=None)
+            # (its record lost, part of its message recorded before the
+            # prompt was, as its thinking)
+            part_held = said_line is None and typed_at is not None and any(
+                -1 < x.get("_line", -1) < typed_at for key in _message_keys("assistant", copies[k][1]) if key[0] != "assistant" for x in replies.get(key, ())
+            )
+            if not (prompt_first and (part_held or (said_line is not None and typed_at is not None and -1 < said_line < typed_at))):
+                continue
         r = next((x for x in replies.get(said, ()) if x.get("_line") == said_line), None) if said_line is not None else None
-        if k - 1 == 0:
-            continue  # (nothing is said before the first prompt)
+        if k - 1 == 0 and not any(-1 < x < lines.get(id(copies[0][1]), -1) for x in said_before_first):
+            continue  # (nothing is said before the first prompt, unless the file holds a message before its copy: the first one's copy lost)
         if r is None:
             # (the reply's record is lost too: by how the file writes them)
             if prompt_first:
@@ -3686,7 +3758,7 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
             return True  # (records were lost in between: what they said can't be known)
         mine = _message_keys(*copies[i]) if b > a else set()
         return any(ks is None or ks & mine for _, ks in told_at[a:b])
-    copies = _split_merged(copies, copy_lines)
+    copies = _calls_first(_split_merged(copies, copy_lines), copy_lines)
     _mark_kept(records, copies, copy_lines)
     order: dict = {}
     copies = _place_replayed(_reply_first(copies, copy_lines, records, order), copy_lines, said_at, records)
@@ -4229,6 +4301,7 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
     for c, (role, blocks) in enumerate(copies):
         for k in _message_keys(role, blocks):
             first_copy.setdefault(k, c)
+    last_written = [max(copy_lines.values(), default=-1)]
     said: dict = {}  # (Claude's messages the file holds, by what they say)
     for r in out:
         if r.get("type") == "assistant" and not r.get("isSidechain"):
@@ -4242,8 +4315,9 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
         if (
             r.get("type") == "user" and not r.get("isMeta") and r.get("parentUuid") and r.get("parentUuid") not in have
             and ((isinstance(msg.get("content"), str) and msg["content"].strip()) or _tool_blocks(r, "text", "text")) and not _tool_blocks(r, "tool_result", "tool_use_id")
-            and _message_keys("user", msg.get("content")) & sent
+            and {k for k in _message_keys("user", msg.get("content")) if not k[1].startswith("[Request interrupted")} & sent  # (not an interruption's mark: every one says the same)
             and last is not None and last.get("type") == "assistant" and _tool_blocks(last, "text", "text") and not _tool_blocks(last, "tool_use", "id")
+            and isinstance(last.get("_line"), int) and any(w > last["_line"] for w in last_written)  # (copies were written after it: the session went on)
             and not last.get("_recovered") and not last.get("_from_copy")  # (a reply read back from a damaged line: its own uuid, the prompt's parent, is what was lost)
             and not (_message_keys("assistant", (last.get("message") or {}).get("content")) & sent)
         ):
@@ -5984,6 +6058,12 @@ def build_turns(chain: list[dict], opts, subagent: bool = False) -> list[Turn]:
                             else:
                                 add("assistant", f"> ⚠️\U000f4e01 _A tool call is missing here: its record {fate}, and only its result (not shown with this --tools setting) shows that it ran._", ts)
                         else:
+                            # (said by the export, with its mark: the line below
+                            # is the human's rejection or the call's error)
+                            fate = "is damaged" if rec.get("_calls_cut") else "was lost"
+                            if msg_of(rec) not in loss_noted:
+                                loss_noted.add(msg_of(rec))
+                                add("assistant", f"> ⚠️\U000f4e01 _A tool call is missing here: its record {fate}._", ts)
                             name = "A tool call whose record was lost"
                     if opts.tools != "full":
                         # Not shown, but a secret named here may be quoted bare in what is.
@@ -6148,18 +6228,23 @@ def build_turns(chain: list[dict], opts, subagent: bool = False) -> list[Turn]:
                         loss_noted.add(msg_key)  # (its damaged record is on no branch shown here)
                         add("assistant", f"> ⚠️\U000f4e01 _The result of {'a subagent' if name in AGENT_TOOLS else 'a tool call'} could not be read: the transcript is damaged here._", ts)
                 elif pending:
-                    if copy:
+                    if copy and opts.tools == "full" and tool_result_text(copy).strip() and not (copy.get("is_error") and tool_result_text(copy).lstrip().startswith(REJECTED_PREFIX)):
+                        # (shown where its record would be: after the batch's
+                        # calls, in their order among the results recorded)
+                        def show_copy(name=name, call=latest_call, copy=copy, lost_whole=lost_whole, ts=ts):
+                            out = tool_result_text(copy)
+                            add("assistant", f"> ⚠️\U000f4e01 _The record of this {name} call's result {'was lost' if lost_whole else 'is damaged'}; its copy, from the conversation Claude Code sent to the model, follows._", ts)
+                            label = "Tool error" if copy.get("is_error") else "Tool result"
+                            of = which_call(call)
+                            label += f": {name} ({html.escape(of, quote=False)})" if of else f": {name}"
+                            add("assistant", f"<details><summary>{label}</summary>\n\n{fence(truncate(R(out), opts.max_output))}\n\n</details>", ts, redacted=True)
+                        held_reports.setdefault(msg_key, []).append((call_order.get(latest_call, (None, 1 << 30))[1], show_copy))
+                    elif copy:
                         out = tool_result_text(copy)
                         failed = f" It did not succeed: {one_line(R(out), 200)}" if copy.get("is_error") else ""
                         fate = "was lost" if lost_whole else "is damaged"
                         if copy.get("is_error") and out.lstrip().startswith(REJECTED_PREFIX):
                             add("assistant", f"> ⚠️\U000f4e01 _The record of this {name} call's result {fate}; the copy Claude Code sent to the model shows the human rejected the call, so it never ran._", ts)
-                        elif opts.tools == "full" and out.strip():
-                            add("assistant", f"> ⚠️\U000f4e01 _The record of this {name} call's result {fate}; its copy, from the conversation Claude Code sent to the model, follows._", ts)
-                            label = "Tool error" if copy.get("is_error") else "Tool result"
-                            of = which_call(latest_call)
-                            label += f": {name} ({html.escape(of, quote=False)})" if of else f": {name}"
-                            add("assistant", f"<details><summary>{label}</summary>\n\n{fence(truncate(R(out), opts.max_output))}\n\n</details>", ts, redacted=True)
                         else:
                             add("assistant", f"> ⚠️\U000f4e01 _The record of this {name} call's result {fate}; the copy Claude Code sent to the model shows it ran.{failed}_", ts, redacted=True)
                     elif latest_call in rec.get("_lost_results", ()) and latest_call in partly_read:
@@ -8706,7 +8791,7 @@ def names_setting(name: str) -> bool:
 ENV_FALLBACK_RE = re.compile(
     r"(?P<name>\b[\w.]*(?i:pass(?:word|wd)?|pwd|secret|token|api_?key|private_?key|credentials?)(?i:_?(?:key|value|str|string|base)){0,2})(?!\w)[\"']?[ \t]*(?:(?::[ \t]*\w+[ \t]*)?=|:)[ \t]*"
     r"(?:(?:(?:os\.)?(?:environ\.get|getenv)|config|Field|env(?:\.\w{1,12})?)\((?:[ \t]*[\"'][^\"'\n]{1,80}[\"'][ \t]*,[ \t]*(?:default[ \t]*=[ \t]*)?|[ \t]*default[ \t]*=[ \t]*)"
-    r"|Field\([ \t]*(?:default_factory[ \t]*=[ \t]*lambda[ \t]*:[ \t]*)?(?:SecretStr\([ \t]*)?)(?P<q>[\"'])(?P<value>[^\"'\n]{4,200})(?P=q)"
+    r"|Field\([ \t]*(?:(?:default_factory[ \t]*=[ \t]*lambda[ \t]*:|default[ \t]*=)[ \t]*)?(?:SecretStr\([ \t]*)?|SecretStr\([ \t]*)(?P<q>[\"'])(?P<value>[^\"'\n]{4,200})(?P=q)"
 )
 # (`hunter2 is my password`: the value, then what it is)
 MY_PASSWORD_RE = re.compile(
@@ -8769,10 +8854,12 @@ PASSWORD_ENTRY_RE = re.compile(r"(?m)(^[ \t]*(?:(?:[-*+\u2022]|\d{1,3}[.)])[ \t]
 # `password for root=X`, `passwords (root / admin): X / Y`, `Password: root=X`
 # 2FA recovery or backup codes: `3f9a2-7c1e4`, `7364 9182`, `84729163`
 RECOVERY_LABEL_RE = re.compile(
-    r"(?im)(?<![\w-])(?:[a-z]{1,20}[ \t]+)?(?:recovery|backup|2fa|mfa|two[ -]factor)(?:[ \t-]+(?:backup|recovery))?(?:[ \t-]+verification)?[ \t-]+codes?\b(?:(?:[ \t]*\([^)\n]{0,40}\)|[ \t]*,[^:\n]{0,40}?|[ \t]+(?:for|are|is|from|of|to|in|on|at|left|again|below|here)\b[^:\n]{0,60}?)?[ \t]*:|[ \t]*(?=\n))[ \t]*"
+    r"(?im)(?<![\w-])(?:[a-z]{1,20}[ \t]+)?(?:recovery|backup|2fa|mfa|two[ -]factor)(?:[ \t-]+(?:backup|recovery))?(?:[ \t-]+verification)?[ \t-]+codes?\b(?:(?:[ \t]*\([^)\n]{0,40}\)|[ \t]*,[^:\n]{0,40}?|[ \t]+(?:for|are|is|from|of|to|in|on|at|left|again|below|here|saved|stored|kept|generated|listed|printed|written)\b[^:\n]{0,60}?)?[ \t]*:|[ \t]*(?=\n))[ \t]*"
 )
+# (beside a code: whether it was used)
+CODE_STATUS = ("used", "unused", "spent", "available", "valid", "invalid", "active", "revoked", "yes", "no", "done", "ok", "new", "old", "x")
 # (one item: a code, or digits spaced in two groups)
-RECOVERY_TOKEN_RE = re.compile(r"(?<![\w-])(?:\d{3,5} \d{3,5}(?![\w-])|[0-9a-zA-Z]{1,12}(?:-[0-9a-zA-Z]{1,12})*)(?![\w-])")
+RECOVERY_TOKEN_RE = re.compile(r"(?<![\w#.-])(?:\d{3,5} \d{3,5}(?![\w-])|[0-9a-zA-Z]{1,12}(?:-[0-9a-zA-Z]{1,12})*)(?![\w-])")
 # `root pw X`, `(pw X)`, `admin, pass X`: a short name for a password, before a value
 PW_SHORT_RE = re.compile(r"((?:^|(?<=[\s(,/]))(?:pw|pass)[ \t]+[\"'`]?)([^\s\"'`,;)]{6,64})(?=[\"'`]?(?:[\s,;)]|\.(?:\s|$)|$))")
 INLINE_HINT_RE = re.compile(r"(?i)passw|logins|creds|credentials")
@@ -9449,7 +9536,12 @@ class Redactor:
             if " " in value:
                 return False  # (only digits are spaced into groups)
             if "-" in value:
-                return len(re.findall(r"\d", value)) >= 2 and all(re.fullmatch(r"[0-9a-f]{4,10}", half) or re.search(r"\d", half) for half in value.split("-"))
+                halves = value.split("-")
+                return len(re.findall(r"\d", value)) >= 2 and all(len(half) >= 3 for half in halves) and all(
+                    re.fullmatch(r"[0-9a-f]{4,10}", half) or re.search(r"\d", half) or (len(halves) >= 3 and re.fullmatch(r"[A-Z]{4,6}", half)) for half in halves
+                )  # (`3f9a2-7c1e4`, `ABCD-EFGH-1234`; not a date or `1.2.3-beta1`)
+            if re.fullmatch(r"[0-9a-f]{8,16}", value) and len(re.findall(r"\d", value)) >= 2 and re.search(r"[a-f]", value):
+                return True  # (hex: `7f3a9b2c`)
             if re.fullmatch(r"[a-zA-Z]+(?:19|20)\d\d|[a-zA-Z]+\d{1,2}|\d{1,2}[a-zA-Z]+", value):
                 return False  # (a word and a year or a number: `codes2024`, `step1`)
             return len(value) >= 8 and bool(re.search(r"\d.*\d", value)) and bool(re.search(r"[a-zA-Z]", value)) and generated_word(value)
@@ -9478,20 +9570,33 @@ class Redactor:
                 else:
                     rest.append(value)
             out.append(line[last:])
-            if not found or any(not re.fullmatch(r"\d{1,2}", x) for x in rest):
+            if not found or any(not (re.fullmatch(r"\d{1,2}", x) or x.lower() in CODE_STATUS) for x in rest):
                 return None
-            # (the rest: list marks, numbering, backticks, a table's bars)
-            if re.search(r"[^\s\d.,;:()|*`\u2022#-]", "".join(out).replace(MASK, "")):
+            # (the rest: list marks, numbering, backticks, quote marks, a
+            # table's bars, and a word on whether it was used)
+            left = "".join(out).replace(MASK, "")
+            for word in CODE_STATUS:
+                left = re.sub(r"(?i)(?<![\w-])" + word + r"(?![\w-])", "", left)
+            if re.search(r"[^\s\d.,;:()|*`\u2022#>\[\]\u2713\u2717-]", left):
                 return None
             return "".join(out)
 
         def table_head(line: str) -> bool:
-            return bool(re.fullmatch(r"[ \t]*\|?[ \t:|-]*-[ \t:|-]*\|?[ \t]*|[ \t]*\|(?:[ \t]*[#\w ]{0,20}[ \t]*\|){1,4}[ \t]*", line))
+            """A table's head (its names about codes) or rule, a fence's
+            opening, or a heading's underline."""
+            if re.fullmatch(r"[ \t]*\|(?:[ \t]*[#\w ]{0,20}[ \t]*\|){1,4}[ \t]*", line):
+                return not re.search(r"[a-zA-Z]", line) or bool(re.search(r"(?i)code|used|status|#", line))
+            return bool(re.fullmatch(r"[ \t]*\|?[ \t:|-]*-[ \t:|-]*\|?[ \t]*|[ \t]*(?:`{3,}|~{3,})[\w-]{0,20}[ \t]*|[ \t]*=+[ \t]*", line))
 
         out, at = [], 0
         for m in RECOVERY_LABEL_RE.finditer(text):
             if m.start() < at:
                 continue
+            if ":" not in m.group(0) and not (
+                re.search(r"(?i)codes\b", m.group(0)) and re.fullmatch(r"[ \t#*_>]*", text[text.rfind("\n", 0, m.start()) + 1 : m.start()])
+                and len(m.group(0).split()) <= 4
+            ):
+                continue  # (with no colon, only a heading: `## Backup codes`, not `the bug in the 2FA code`)
             out.append(text[at : m.end()])
             at = m.end()
             eol = text.find("\n", at)
@@ -9508,10 +9613,11 @@ class Redactor:
             for n in range(1, min(len(lines), 32)):
                 line = lines[n]
                 if not line.strip():
-                    if got or blank:
-                        break
+                    if blank or (got and not (n + 1 < len(lines) and codes_in(lines[n + 1]) is not None)):
+                        break  # (a blank line between codes, as in a numbered list, goes on)
                     blank += 1
                     continue
+                blank = 0 if got else blank
                 done = codes_in(line)
                 if done is None:
                     if not got and head < 2 and table_head(line):
@@ -9675,7 +9781,7 @@ class Redactor:
                 self.count += 1
                 return m.group(0)[: m.start(1) - m.start()] + MASK + m.group(0)[m.end(1) - m.start() :]
             text = SSH_USERINFO_RE.sub(userinfo, text)
-        if "base64" in text and BASIC_ENCODED_RE.search(text):
+        if "base64" in text and (BASIC_ENCODED_RE.search(text) or BASIC_OUTPUT_RE.search(text)):
             def basic(m: re.Match) -> str:
                 value = m.group(1)
                 if MASK in value or value.startswith("\\") or not should_mask("password", "password", value, "quoted"):
@@ -9704,8 +9810,11 @@ class Redactor:
                 except (ValueError, UnicodeDecodeError):
                     return m.group(0)
                 password = plain.partition(":")[2].strip()
-                if not password or MASK in value or not re.fullmatch(r"[\w.@+-]{1,64}:(?!//)(?!\d{1,5}(?:/\S*)?$)\S{4,200}", plain.strip()):
+                user = plain.strip().partition(":")[0]
+                if not password or MASK in value or not re.fullmatch(r"[\w.@+-]{1,64}:(?!//)\S[^\n]{3,199}", plain.strip()):
                     return m.group(0)  # (`user:password`, not any text with a colon)
+                if re.fullmatch(r"\d{1,5}(?:/\S*)?", password) and ("." in user or user.lower() == "localhost"):
+                    return m.group(0)  # (`host:port`)
                 self.remember(value)
                 self.remember(password, password=True)  # (the password, in the traced command above it)
                 self.count += 1

@@ -1276,3 +1276,259 @@ class Round105(Base):
                 body = self.body_of(s, "three-lost", [x for i, x in enumerate(lines) if i not in drop])
                 self.assertTrue(ordered(body, [w for t in turns for w in t]))
                 self.assertNotIn("hold nothing more", body)
+
+
+class Round106(Base):
+    INTR = {"type": "text", "text": "[Request interrupted by user]"}
+    REJECTED = "The user doesn't want to proceed with this tool use. The tool use was rejected."
+    body_of = Round105.body_of
+    text = staticmethod(Round105.text)
+
+    @staticmethod
+    def rec(lines, needle):
+        return next(i for i, x in enumerate(lines) if '"uuid"' in x and "api-request" not in x and needle in x)
+
+    def prompt_then_copies(self, s, text, previous, pf, before=()):
+        s._rec("user", {"role": "user", "content": text})
+        if previous is not None and not pf:
+            s.copy("assistant", previous)
+        s.copy("user", [*before, self.text(text)])
+        if previous is not None and pf:
+            s.copy("assistant", previous)
+
+    def test_final_interruption_keeps_the_turns(self):
+        # (every interruption says the same: the last one's text matches an
+        # earlier copy, which is no sign of a rewind)
+        s = Session()
+        s.prompt("first prompt AAA")
+        s.reply("first reply BBB")
+        s._rec("user", {"role": "user", "content": "second prompt CCC"})
+        s.copy("assistant", [self.text("first reply BBB")])
+        s.copy("user", [self.text("second prompt CCC")])
+        s.reply("second reply DDD, cut short")
+        s.interrupt()
+        s._rec("user", {"role": "user", "content": "third prompt EEE"})
+        s.copy("assistant", [self.text("second reply DDD, cut short")])
+        s.copy("user", [self.INTR, self.text("third prompt EEE")])
+        s.assistant(self.text("third reply FFF part one"), self.text("third reply GGG part two"))
+        s.interrupt()
+        lines = s.jsonl()
+        drop = {nth_record(lines, "first reply BBB"), nth_record(lines, "GGG")}
+        body = self.body_of(s, "final-intr", [x for i, x in enumerate(lines) if i not in drop])
+        self.assertTrue(ordered(body, ["AAA", "BBB", "CCC", "DDD", "[Request interrupted", "EEE", "FFF"]))
+
+    def test_lost_reply_and_prompt_with_one_pair_of_copies(self):
+        for intr in (False, True):
+            for pf in (False, True):
+                with self.subTest(intr=intr, pf=pf):
+                    s = Session()
+                    s.prompt("first prompt AAA")
+                    bbb = s.reply("first reply BBB")
+                    if intr:
+                        s.interrupt()
+                    self.prompt_then_copies(s, "second prompt CCC", bbb, pf, [self.INTR] if intr else [])
+                    s.reply("second reply DDD")
+                    lines = s.jsonl()
+                    keep = [x for x in lines if not ('"uuid"' in x and "api-request" not in x and ("BBB" in x or "CCC" in x or "interrupted" in x))]
+                    body = self.body_of(s, f"one-pair-{intr}{pf}", keep)
+                    self.assertTrue(ordered(body, ["AAA", "BBB", "CCC", "DDD"]))
+
+    def test_reply_with_thinking_rebuilt_from_a_late_copy(self):
+        for first_copy in (True, False):
+            with self.subTest(first_copy=first_copy):
+                s = Session()
+                s.prompt("PROMPT0q please do step 0 now")
+                blocks = [{"type": "thinking", "thinking": "THINK0t pondering", "signature": "x"}, self.text("REPLY0a answer text")]
+                s.assistant(*blocks)
+                self.prompt_then_copies(s, "PROMPT1q please do step 1 now", blocks, True)
+                s.reply("REPLY1a fine")
+                lines = s.jsonl()
+                drop = {nth_record(lines, "REPLY0a")} | (set() if first_copy else {next(i for i, x in enumerate(lines) if "api-request" in x)})
+                body = self.body_of(s, f"thinking-{first_copy}", [x for i, x in enumerate(lines) if i not in drop])
+                self.assertTrue(ordered(body, ["PROMPT0q", "REPLY0a", "PROMPT1q", "REPLY1a"]))
+
+    def test_lost_prompt_when_the_first_copy_is_damaged(self):
+        for how in ("cut", "lost"):
+            with self.subTest(how=how):
+                s = Session()
+                s.prompt("PROMPT0q please do step 0 now")
+                r = s.reply("REPLY0a answer text")
+                self.prompt_then_copies(s, "PROMPT1q please do step 1 now", r, True)
+                s.reply("REPLY1a answer text")
+                lines = [x for x in s.jsonl() if "PROMPT1q" not in x or "api-request" in x]
+                if how == "cut":
+                    lines[1] = lines[1][:130]
+                else:
+                    del lines[1]
+                body = self.body_of(s, f"first-copy-{how}", lines)
+                self.assertTrue(ordered(body, ["REPLY0a", "PROMPT1q", "REPLY1a"]))
+
+    def rejected(self, pf, first, second, text="Deploying.", interrupted_before=False, after_tool=False):
+        s = Session()
+        s.prompt("first prompt please")
+        r = s.reply("partial first reply" if interrupted_before else "first reply")
+        if interrupted_before:
+            s.interrupt()
+        self.prompt_then_copies(s, first, r, pf, [self.INTR] if interrupted_before else [])
+        call = s.call("toolu_1", "Bash", {"command": "make deploy"}, text)
+        res = s.result("toolu_1", self.REJECTED, err=True)
+        s.interrupt()
+        s._rec("user", {"role": "user", "content": second})
+        if not pf:
+            s.copy("assistant", call)
+        s.copy("user", [res, self.INTR, self.text(second)])
+        if pf:
+            s.copy("assistant", call)
+        if after_tool:
+            lint = s.call("toolu_2", "Bash", {"command": "make lint"}, "Linting.")
+            done = s.result("toolu_2", "lint ok")
+            s.copy("assistant", lint)
+            s.copy("user", [done])
+        rr = s.reply("third reply")
+        self.prompt_then_copies(s, "fourth prompt", rr, pf)
+        s.reply("fourth reply")
+        return s
+
+    def test_cut_prompt_before_a_rejected_call(self):
+        for pf in (False, True):
+            for interrupted_before in (False, True):
+                for cut in (64, 90):
+                    with self.subTest(pf=pf, interrupted_before=interrupted_before, cut=cut):
+                        s = self.rejected(pf, "second prompt ALPHA", "third prompt BRAVO", interrupted_before=interrupted_before)
+                        lines = s.jsonl()
+                        a, b = self.rec(lines, '"content":"second prompt ALPHA"'), self.rec(lines, '"content":"third prompt BRAVO"')
+                        body = self.body_of(s, "alpha", [x[:cut] if i == a else x for i, x in enumerate(lines) if i != b])
+                        self.assertTrue(ordered(body, ["ALPHA", "make deploy", "BRAVO", "third reply"]))
+                        self.assertEqual(body.count("BRAVO"), 1)
+
+    def test_cut_result_of_a_rejected_call(self):
+        for pf in (False, True):
+            with self.subTest(pf=pf):
+                s = self.rejected(pf, "second prompt run it", "third prompt instead", after_tool=True)
+                lines = s.jsonl()
+                k = next(i for i, x in enumerate(lines) if '"tool_result"' in x and '"uuid"' in x)
+                body = self.body_of(s, "rejected-cut", [x[:90] if i == k else x for i, x in enumerate(lines)])
+                self.assertEqual(body.count("third prompt instead"), 1)
+                self.assertTrue(ordered(body, ["make deploy", "[Request interrupted", "third prompt instead"]))
+
+    def test_lost_text_before_a_rejected_call(self):
+        for pf in (False, True):
+            for also in ("", "lost", "cut"):
+                with self.subTest(pf=pf, also=also):
+                    s = self.rejected(pf, "second prompt run it", "third prompt instead", text="I will deploy now.")
+                    lines = s.jsonl()
+                    t, p = self.rec(lines, '"I will deploy now."'), self.rec(lines, '"content":"third prompt instead"')
+                    keep = [x[:120] if (i == p and also == "cut") else x for i, x in enumerate(lines) if i != t and not (i == p and also == "lost")]
+                    body = self.body_of(s, "deploy-text", keep)
+                    self.assertTrue(ordered(body, ["second prompt run it", "I will deploy now.", "make deploy", "third prompt instead"]))
+
+    def test_cut_reply_and_a_lost_prompt_before_a_call(self):
+        for pf in (False, True):
+            for parallel in (False, True):
+                with self.subTest(pf=pf, parallel=parallel):
+                    s = Session()
+                    prev = None
+                    for n in (0, 1):
+                        self.prompt_then_copies(s, f"PROMPT{n} words", prev, pf)
+                        prev = s.reply(f"REPLY{n} said")
+                    self.prompt_then_copies(s, "PROMPT2 words", prev, pf)
+                    if parallel:
+                        b = [self.text("TXT2 run"), {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/f/a"}}, {"type": "tool_use", "id": "t2", "name": "Read", "input": {"file_path": "/f/b"}}]
+                        s.assistant(*b)
+                        r1, r2 = s.result("t1", "OUTA"), s.result("t2", "OUTB")
+                        s.copy("assistant", b)
+                        s.copy("user", [r1, r2])
+                    else:
+                        c = s.call("t1", "Bash", {"command": "ls"}, "TXT2 run")
+                        r = s.result("t1", "OUTA")
+                        s.copy("assistant", c)
+                        s.copy("user", [r])
+                    prev = s.reply("REPLY2 said")
+                    self.prompt_then_copies(s, "FINAL words", prev, pf)
+                    s.reply("FINAL said")
+                    lines = s.jsonl()
+                    a, b2 = self.rec(lines, '"REPLY0 said"'), self.rec(lines, '"content":"PROMPT2 words"')
+                    cut = lines[a].index('"uuid"')
+                    body = self.body_of(s, "cut-reply", [x[:cut] if i == a else x for i, x in enumerate(lines) if i != b2])
+                    self.assertTrue(ordered(body, ["PROMPT0", "REPLY0", "PROMPT1", "REPLY1", "PROMPT2", "TXT2 run", "REPLY2", "FINAL words"]))
+
+    def test_copied_result_in_batch_order(self):
+        s = Session()
+        s.prompt("read both files")
+        b = [self.text("Reading both."), {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/f/alpha.txt"}}, {"type": "tool_use", "id": "t2", "name": "Read", "input": {"file_path": "/f/beta.txt"}}]
+        s.assistant(*b)
+        r1, r2 = s.result("t1", "ALPHA CONTENT"), s.result("t2", "BETA CONTENT")
+        s.copy("assistant", b)
+        s.copy("user", [r1, r2])
+        r = s.reply("Both read.")
+        self.prompt_then_copies(s, "thanks", r, False)
+        s.reply("welcome")
+        lines = s.jsonl()
+        k = next(i for i, x in enumerate(lines) if '"tool_result"' in x and "BETA CONTENT" in x and "api-request" not in x)
+        body = self.body_of(s, "batch-order", [x for i, x in enumerate(lines) if i != k])
+        self.assertTrue(ordered(body, ["ALPHA CONTENT", "BETA CONTENT", "Both read."]))
+
+    def test_lost_call_of_a_rejection_has_a_marked_note(self):
+        for tools in ("full", "summary", "none"):
+            with self.subTest(tools=tools):
+                s = Session()
+                s.prompt("PROMPT0 deploy it")
+                s.call("toolu_9", "Bash", {"command": "make deploy CMD9x"}, "Deploying.")
+                s.result("toolu_9", self.REJECTED, err=True)
+                s.interrupt()
+                s.prompt("PROMPT1 later")
+                s.reply("REPLY1 done")
+                lines = s.jsonl()
+                k = self.rec(lines, "CMD9x")
+                out, _, code = self.run_tool(s.write(self.dir / f"lost-rejected-{tools}", [x for i, x in enumerate(lines) if i != k]), "--tools", tools)
+                self.assertEqual(code, 0)
+                self.assertRegex(out, r"> ⚠️\S* ⟦\w+⟧ _A tool call is missing here: its record was lost\._")
+                self.assertIn("rejected a tool call whose record was lost", out)
+
+    def test_damaged_reply_before_an_interruption_and_a_lost_prompt(self):
+        # (prompt first; the first prompt's copy and Claude's reply cut, the
+        # next prompt and the last reply lost: the reply's copy, the file's
+        # last line, comes back before the interruption)
+        s = Session()
+        s.prompt("PROMPT0q please do step 0 now")
+        s.copy("user", [self.text("PROMPT0q please do step 0 now")])
+        r = s.reply("REPLY0a partial")
+        s.interrupt()
+        s._rec("user", {"role": "user", "content": "PROMPT1q please do step 1 now"})
+        s.copy("user", [self.INTR, self.text("PROMPT1q please do step 1 now")])
+        s.copy("assistant", r)
+        s.reply("REPLY1a answer text")
+        lines = s.jsonl()
+        first_copy = next(i for i, x in enumerate(lines) if "api-request" in x)
+        reply = self.rec(lines, '"REPLY0a partial"')
+        drop = {self.rec(lines, '"content":"PROMPT1q'), self.rec(lines, "REPLY1a")}
+        damaged = [x[:119] if i == first_copy else x[:85] if i == reply else x for i, x in enumerate(lines) if i not in drop]
+        body = self.body_of(s, "damaged-reply-intr", damaged)
+        self.assertTrue(ordered(body, ["PROMPT0q", "REPLY0a partial", "[Request interrupted", "PROMPT1q"]), body)
+
+    def test_lost_reply_after_a_rejection_with_a_cut_interruption(self):
+        # (reply first; the result's copy cut, Claude's reply lost and the
+        # interruption after it cut: the near edge is not the later copy of
+        # an interruption, sent after the reply's)
+        s = Session()
+        s.prompt("PROMPT0q please do step 0 now")
+        s.copy("user", [self.text("PROMPT0q please do step 0 now")])
+        call = s.call("t0_r", "Bash", {"command": "echo CMD0r"}, "STEP0r deploying")
+        res = s.result("t0_r", self.REJECTED, err=True)
+        s.interrupt()
+        s._rec("user", {"role": "user", "content": "PROMPT1q please do step 1 now"})
+        s.copy("assistant", call)
+        s.copy("user", [res, self.INTR, self.text("PROMPT1q please do step 1 now")])
+        r = s.reply("REPLY1a partial")
+        s.interrupt()
+        self.prompt_then_copies(s, "PROMPT2q please do step 2 now", r, False, [self.INTR])
+        r2 = s.reply("REPLY2a answer text")
+        self.prompt_then_copies(s, "PROMPT3q please do step 3 now", r2, False)
+        s.reply("REPLY3a answer text")
+        lines = s.jsonl()
+        res_copy = next(i for i, x in enumerate(lines) if "api-request" in x and "tool_result" in x)
+        intr2 = [i for i, x in enumerate(lines) if '"uuid"' in x and "api-request" not in x and "[Request interrupted" in x][1]
+        drop = self.rec(lines, '"REPLY1a partial"')
+        damaged = [x[:192] if i == res_copy else x[:56] if i == intr2 else x for i, x in enumerate(lines) if i != drop]
+        body = self.body_of(s, "cut-intr-lost-reply", damaged)
+        self.assertTrue(ordered(body, ["PROMPT0q", "CMD0r", "PROMPT1q", "REPLY1a partial", "PROMPT2q", "REPLY2a", "PROMPT3q", "REPLY3a"]), body)

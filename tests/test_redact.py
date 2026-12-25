@@ -141,6 +141,29 @@ class Round100Secrets(unittest.TestCase):
         for t in ("+ echo 'http://example.com:8080'\n+ base64\naHR0cDovL2V4YW1wbGUuY29tOjgwODA=", "Recovery codes:\n| 1 | 12 |\n| 2 | 13 |"):
             self.assertEqual(masked(t), t, t)
 
+    def test_round106_forms(self):
+        for t, vs in (("GitHub recovery codes:\n```\n3f9a2-7c1e4\n8b2d1-9e7a3\n```", ("3f9a2-7c1e4", "8b2d1-9e7a3")),
+                      ("> Recovery codes:\n> 3f9a2-7c1e4\n> 8b2d1-9e7a3", ("3f9a2-7c1e4", "8b2d1-9e7a3")),
+                      ("BACKUP CODES\n=====\n84729163\n29384756", ("84729163", "29384756")),
+                      ("Backup codes:\n1. 8472 9163\n\n2. 2938 4756", ("8472 9163", "2938 4756")),
+                      ("Recovery codes:\n| 3f9a2-7c1e4 | no |\n| 8b2d1-9e7a3 | used |", ("3f9a2-7c1e4", "8b2d1-9e7a3")),
+                      ("Backup codes:\n3f9a2-7c1e4 (used)\n8b2d1-9e7a3", ("3f9a2-7c1e4", "8b2d1-9e7a3")),
+                      ("Recovery codes:\n7f3a9b2c\n48b1c9a2", ("7f3a9b2c", "48b1c9a2")),
+                      ("Backup codes:\nABCD-EFGH-1234\nWXYZ-QRST-5678", ("ABCD-EFGH-1234", "WXYZ-QRST-5678")),
+                      ("2FA backup codes saved in 1Password:\n84729163\n29384756", ("84729163", "29384756")),
+                      ("+ printf %s admin:12345\n+ base64\nYWRtaW46MTIzNDU=", ("YWRtaW46MTIzNDU=",)),
+                      ("+ echo -n 'deploy:correct horse battery'\n+ base64\nZGVwbG95OmNvcnJlY3QgaG9yc2UgYmF0dGVyeQ==", ("ZGVwbG95OmNvcnJlY3QgaG9yc2UgYmF0dGVyeQ==",)),
+                      ('$ echo -n "$U:$P" | base64\nZGVwbG95Okh4N2tRMm1Qejl3', ("ZGVwbG95Okh4N2tRMm1Qejl3",)),
+                      ('api_key: SecretStr = Field(default=SecretStr("Hx7#kQ2mPz9w"))\npassword = SecretStr("Qm4!zR8vTb2n")', ("Hx7#kQ2mPz9w", "Qm4!zR8vTb2n")),
+                      ("## Backup codes\n\n84729163\n29384756", ("84729163", "29384756"))):
+            out = masked(t)
+            for v in vs:
+                self.assertNotIn(v, out, t)
+        for t in ("PRs touching recovery codes\n\n- #123456\n- #123457", "Fixed the bug in the 2FA code\n1. 1234567\n2. 7654321",
+                  "## Backup codes\n\n| Issue | Count |\n|---|---|\n| 1001234 | 12 |", "MFA codes:\n- 2024-10-07T12:30", "Recovery codes:\n- 1.2.3-beta1",
+                  "+ printf %s db.example.com:5432\n+ base64\nZGIuZXhhbXBsZS5jb206NTQzMg=="):
+            self.assertEqual(masked(t), t, t)
+
     def test_punctuation_kept(self):
         self.assertEqual(masked("(Xk9mPq2rT7vL) is my password"), "(%s) is my password" % ce.MASK)
         self.assertEqual(masked("Xk9mPq2rT7vL, is my password"), "%s, is my password" % ce.MASK)
