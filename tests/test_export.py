@@ -3,11 +3,15 @@ model, warnings, and where the export may be written."""
 
 import itertools
 import json
+import os
 import re
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+import session
 from session import Session, export
 
 
@@ -1532,3 +1536,293 @@ class Round106(Base):
         damaged = [x[:192] if i == res_copy else x[:56] if i == intr2 else x for i, x in enumerate(lines) if i != drop]
         body = self.body_of(s, "cut-intr-lost-reply", damaged)
         self.assertTrue(ordered(body, ["PROMPT0q", "CMD0r", "PROMPT1q", "REPLY1a partial", "PROMPT2q", "REPLY2a", "PROMPT3q", "REPLY3a"]), body)
+
+
+class Round107(Base):
+    """Sessions of the turn kinds the round-107 review used, damaged by line."""
+
+    INTR = {"type": "text", "text": "[Request interrupted by user]"}
+    REJECTED = "The user doesn't want to proceed with this tool use. The tool use was rejected."
+    body_of = Round105.body_of
+
+    @staticmethod
+    def T(t):
+        return {"type": "text", "text": t}
+
+    def build(self, kinds, pf):
+        s, prev, before, want = Session(), None, [], []
+        for n, k in enumerate([*kinds, "final"]):
+            p = f"PRM{n}x ask about step {n}"
+            s._rec("user", {"role": "user", "content": p}, promptId="p")
+            if prev is not None and not pf:
+                s.copy("assistant", prev)
+            s.copy("user", [*before, self.T(p)])
+            if prev is not None and pf:
+                s.copy("assistant", prev)
+            want.append(p)
+            before = []
+            if k == "final":
+                s.reply(f"RPL{n}z the end")
+                want.append(f"RPL{n}z the end")
+                break
+            if k == "plain":
+                prev = s.reply(f"RPL{n}a plain answer")
+                want.append(f"RPL{n}a plain answer")
+            elif k == "tool":
+                c = s.call(f"toolu_{n}", "Bash", {"command": f"echo CMD{n}c"}, f"TXT{n}c running")
+                r = s.result(f"toolu_{n}", f"OUT{n}c result")
+                s.copy("assistant", c)
+                s.copy("user", [r])
+                prev = s.reply(f"RPL{n}c done")
+                want += [f"TXT{n}c running", f"CMD{n}c", f"RPL{n}c done"]
+            elif k == "par":
+                b = [self.T(f"TXT{n}p reading"), {"type": "tool_use", "id": f"toolu_{n}a", "name": "Read", "input": {"file_path": f"/f/A{n}p"}},
+                     {"type": "tool_use", "id": f"toolu_{n}b", "name": "Read", "input": {"file_path": f"/f/B{n}p"}}]
+                s.assistant(*b)
+                r1, r2 = s.result(f"toolu_{n}a", f"OUTA{n}p first"), s.result(f"toolu_{n}b", f"OUTB{n}p second")
+                s.copy("assistant", b)
+                s.copy("user", [r1, r2])
+                prev = s.reply(f"RPL{n}p both")
+                want += [f"TXT{n}p reading", f"OUTA{n}p first", f"OUTB{n}p second", f"RPL{n}p both"]
+            elif k == "intr":
+                prev = s.reply(f"RPL{n}i partial cut")
+                s.interrupt()
+                before = [self.INTR]
+                want.append(f"RPL{n}i partial cut")
+            elif k == "thintr":
+                prev = s.assistant({"type": "thinking", "thinking": f"THK{n}u musing", "signature": "sig"}, self.T(f"RPL{n}u half said"))
+                s.interrupt()
+                before = [self.INTR]
+                want += [f"THK{n}u musing", f"RPL{n}u half said"]
+        return s, want
+
+    def check(self, kinds, pf, damage, gone=(), tools="summary"):
+        s, want = self.build(kinds, pf)
+        lines = s.jsonl()
+        out = [x if damage.get(i) is None else x[: damage[i]] for i, x in enumerate(lines) if not (i in damage and damage[i] is None)]
+        name = f"{'-'.join(kinds)}-{'pf' if pf else 'rf'}-{'-'.join(f'{i}{c or ""}' for i, c in sorted(damage.items()))}"
+        body = self.body_of(s, name, out, "--tools", tools, "--thinking")
+        expect = [w for w in want if w not in gone]
+        self.assertTrue(ordered(body, expect), (name, [(w, body.find(w)) for w in expect]))
+
+    def test_interrupted_reply_whose_next_copy_is_cut(self):
+        self.check(["intr"], False, {2: None, 6: 100, 7: None}, gone={"RPL1z the end"})
+        self.check(["plain", "intr"], True, {6: None, 9: 100, 11: None}, gone={"RPL2z the end"})
+        self.check(["plain", "intr", "intr"], True, {6: None, 9: 222, 11: 137})
+
+    def test_cut_reply_beside_another_cut_record(self):
+        self.check(["plain", "intr"], True, {6: 146, 7: 233})
+        self.check(["plain", "intr", "plain"], True, {6: 162, 9: 182})
+
+    def test_thinking_of_an_interrupted_reply(self):
+        for pf in (True, False):
+            self.check(["plain", "thintr"], pf, {6: None, 8: None})
+
+    def test_reply_after_a_cut_prompt(self):
+        self.check(["intr", "thintr"], True, {4: 137, 5: None, 8: None})
+        self.check(["intr", "thintr"], True, {4: 137, 5: None, 7: None, 8: None})
+
+    def test_copied_parallel_result_before_a_damaged_reply(self):
+        self.check(["par"], False, {6: 86, 9: 197}, tools="full")
+
+    def test_lost_prompt_before_a_reply_whose_copy_is_cut(self):
+        self.check(["plain", "tool", "intr"], True, {12: None, 17: None, 19: 26})
+
+    def test_lost_prompt_whose_neighbours_copies_are_cut(self):
+        self.check(["plain", "tool"], True, {1: 26, 3: None, 5: 55, 13: 39})
+
+    def test_output_by_another_name_for_the_transcript(self):
+        s = Session()
+        s.prompt("hello there")
+        s.reply("hi")
+        path = s.write(self.dir / "hard")
+        size = path.stat().st_size
+        os.link(path, self.dir / "hard.md")
+        for target in (str(self.dir / "hard.md"), f"/proc/self/root{self.dir / 'hard.md'}"):
+            with self.subTest(target=target):
+                _, err, code = self.run_tool(path, "-o", target)
+                self.assertNotEqual(code, 0)
+                self.assertIn("same file", err)
+                self.assertEqual(path.stat().st_size, size)
+
+    # (the round-107 correctness review's cases)
+
+    def send(self, s, text, prev, pf, before=()):
+        s._rec("user", {"role": "user", "content": text}, promptId="p")
+        if prev is not None and not pf:
+            s.copy("assistant", prev)
+        s.copy("user", [*before, self.T(text)])
+        if prev is not None and pf:
+            s.copy("assistant", prev)
+
+    def compact(self, s, n):
+        u = f"00000000-0000-4000-8000-{900 + n:012d}"
+        s.lines.append({"parentUuid": s.last, "isSidechain": False, "type": "system", "subtype": "compact_boundary", "content": "Conversation compacted",
+                        "uuid": u, "timestamp": "2026-01-01T01:00:00.000Z", "sessionId": s.sid, "compactMetadata": {"trigger": "auto"}})
+        s.last = u
+        txt = f"This session is being continued from a previous conversation that ran out of context. The summary below covers it.\n\nSUMMARY{n}x"
+        s._rec("user", {"role": "user", "content": txt}, isCompactSummary=True)
+        s.copy("user", [self.T(txt)])
+
+    def queued(self, s, q):
+        r = s._rec("attachment", None)
+        att = {"type": "queued_command", "prompt": q, "origin": {"kind": "human"}}
+        s.lines[-1] = {("attachment" if k == "message" else k): (att if k == "message" else v) for k, v in r.items()}  # (before its uuid, as written)
+
+    def damaged(self, s, name, drop=(), cut=None, tools="full"):
+        lines = s.jsonl()
+        cut = cut or {}
+        out = [x[: cut[i]] if i in cut else x for i, x in enumerate(lines) if i not in drop]
+        return self.body_of(s, name, out, "--tools", tools)
+
+    def test_lost_boundary_and_an_earlier_reply(self):
+        for pf in (True, False):
+            s = Session()
+            self.send(s, "PROMPT0x", None, pf)
+            r = s.reply("REPLY0x")
+            self.send(s, "PROMPT1x", r, pf)
+            call = s.call("t1", "Bash", {"command": "CMD1x"}, "TEXT1x")
+            res = s.result("t1", "OUT1x")
+            s.copy("assistant", call)
+            s.copy("user", [res])
+            s.reply("REPLY1x")
+            self.compact(s, 2)
+            self.send(s, "PROMPT3x", None, pf)
+            s.reply("FINALREPLYx")
+            lines = s.jsonl()
+            drop = {Round106.rec(lines, '"REPLY0x"'), next(i for i, x in enumerate(lines) if "compact_boundary" in x)}
+            body = self.damaged(s, f"lost-boundary-{pf}", drop)
+            self.assertTrue(ordered(body, ["PROMPT0x", "REPLY0x", "PROMPT1x", "TEXT1x", "OUT1x", "REPLY1x", "PROMPT3x", "FINALREPLYx"]), body)
+
+    def test_lost_prompt_after_a_lost_summary_copy(self):
+        for pf in (True, False):
+            s = Session()
+            self.compact(s, 0)
+            self.send(s, "PROMPT1x", None, pf)
+            r = s.reply("REPLY1x")
+            self.send(s, "PROMPT2x", r, pf)
+            s.reply("FINALREPLYx")
+            lines = s.jsonl()
+            body = self.damaged(s, f"summary-copy-{pf}", {2, 3})
+            self.assertTrue(ordered(body, ["SUMMARY0x", "PROMPT1x", "REPLY1x", "PROMPT2x"]), body)
+
+    def test_first_prompt_said_again_its_copy_and_reply_lost(self):
+        for pf in (True, False):
+            s = Session()
+            self.send(s, "continue", None, pf)
+            r = s.reply("REPLY0x")
+            self.send(s, "continue", r, pf)
+            r = s.reply("REPLY1x")
+            self.send(s, "PROMPT2x", r, pf)
+            s.reply("FINALREPLYx")
+            body = self.damaged(s, f"continue-first-{pf}", {1, 2})
+            self.assertTrue(ordered(body, ["continue", "REPLY0x", "continue", "REPLY1x", "PROMPT2x"]), body)
+
+    def test_rewind_after_an_interruption_new_prompt_cut(self):
+        for pf in (True, False):
+            s = Session()
+            self.send(s, "PROMPTAx", None, pf)
+            ra = s.reply("REPLYAx")
+            branch = s.last
+            self.send(s, "PROMPTXx", ra, pf)
+            s.reply("REPLYXx")
+            s.interrupt()
+            s.last = branch
+            self.send(s, "PROMPTBx", None, pf)
+            rb = s.reply("REPLYBx")
+            self.send(s, "PROMPTCx", rb, pf)
+            s.reply("FINALx")
+            lines = s.jsonl()
+            body = self.damaged(s, f"rewind-cut-{pf}", {Round106.rec(lines, '"REPLYXx"')}, {Round106.rec(lines, '"PROMPTBx"'): 100})
+            self.assertTrue(ordered(body, ["PROMPTAx", "REPLYAx", "PROMPTBx", "REPLYBx", "PROMPTCx", "FINALx"]), body)
+
+    def queued_session(self):
+        s = Session()
+        self.send(s, "PROMPT0x", None, False)
+        call = s.call("t0", "Bash", {"command": "CMD0x"})
+        res = s.result("t0", "OUT0x")
+        self.queued(s, "QUEUED0x")
+        s.copy("assistant", call)
+        s.copy("user", [res, self.T("<system-reminder>\nThe user sent a new message while you were working:\nQUEUED0x\n\nThis is how Claude Code surfaces a message sent mid-turn.\n</system-reminder>")])
+        r = s.reply("REPLY0x")
+        self.send(s, "PROMPT1x", r, False)
+        s.reply("FINALREPLYx")
+        return s
+
+    def test_queued_prompt_cut_in_its_first_characters(self):
+        s = self.queued_session()
+        lines = s.jsonl()
+        k = next(i for i, x in enumerate(lines) if "queued_command" in x)
+        body = self.damaged(s, "queued-cut", cut={k: lines[k].index('"prompt":"') + 11})
+        self.assertTrue(ordered(body, ["OUT0x", "QUEUED0x", "REPLY0x", "PROMPT1x"]), body)
+
+    def test_lost_result_before_a_queued_prompt(self):
+        s = self.queued_session()
+        lines = s.jsonl()
+        k = next(i for i, x in enumerate(lines) if '"tool_result"' in x and "api-request" not in x)
+        body = self.damaged(s, "queued-result", {k})
+        self.assertTrue(ordered(body, ["CMD0x", "OUT0x", "QUEUED0x", "REPLY0x"]), body)
+
+    def test_reply_of_two_texts_in_a_prompt_first_file(self):
+        for which in ('"REPLY0x"', '"content":"PROMPT1x"'):
+            s = Session()
+            self.send(s, "PROMPT0x", None, True)
+            a, b = s.reply("REPLYA0x"), s.reply("REPLY0x")
+            s.lines[-1]["message"]["id"] = s.lines[-2]["message"]["id"] = "msg_two"
+            self.send(s, "PROMPT1x", a + b, True)
+            r = s.reply("REPLY1x")
+            self.send(s, "PROMPT2x", r, True)
+            s.reply("FINALx")
+            lines = s.jsonl()
+            body = self.damaged(s, f"two-texts-{len(which)}", {Round106.rec(lines, which)})
+            self.assertTrue(ordered(body, ["PROMPT0x", "REPLYA0x", "REPLY0x", "PROMPT1x", "REPLY1x", "PROMPT2x"]), body)
+
+    def test_lost_reply_whose_interruption_survives(self):
+        self.check(["intr", "plain", "thintr", "intr"], True, {13: None, 17: None, 18: 284})
+
+    def test_repeated_reply_cut_beside_its_copy(self):
+        # (a rejected call, its interruption merged with a prompt said twice,
+        # the same reply after each: both replies and the last prompt cut)
+        s = Session()
+        s._rec("user", {"role": "user", "content": "PA deploy"}, promptId="p")
+        s.copy("user", [self.T("PA deploy")])
+        call = s.call("t1", "Bash", {"command": "make deploy"})
+        res = s.result("t1", "The user doesn't want to proceed with this tool use. The tool use was rejected.", err=True)
+        s.interrupt()
+        s._rec("user", {"role": "user", "content": "continue please"})
+        s.copy("assistant", call)
+        s.copy("user", [res, self.INTR, self.T("continue please")])
+        r = s.reply("RSAME ok")
+        s._rec("user", {"role": "user", "content": "continue please"}, promptId="p")
+        s.copy("assistant", r)
+        s.copy("user", [self.T("continue please")])
+        s.reply("RSAME ok")
+        s._rec("user", {"role": "user", "content": "PZ final"}, promptId="p")
+        s.copy("assistant", r)
+        s.copy("user", [self.T("PZ final")])
+        s.reply("RZ end")
+        lines = s.jsonl()
+        cut = {i: (lines[i].index('"message"') + lines[i].index('"uuid"')) // 2 for i in (8, 12, 13)}
+        body = self.damaged(s, "repeat-cut", cut=cut)
+        self.assertTrue(ordered(body, ["make deploy", "continue please", "RSAME ok", "continue please", "RSAME ok", "PZ final", "RZ end"]), body)
+
+    def test_same_export_on_every_run(self):
+        # (a reply of two texts, one record lost: read the same whatever
+        # order Python's sets take on that run)
+        s = Session()
+        self.send(s, "PROMPT0x", None, True)
+        a, b = s.reply("REPLYA0x"), s.reply("REPLY0x")
+        s.lines[-1]["message"]["id"] = s.lines[-2]["message"]["id"] = "msg_two"
+        self.send(s, "PROMPT1x", a + b, True)
+        r = s.reply("REPLY1x")
+        self.send(s, "PROMPT2x", r, True)
+        s.reply("FINALx")
+        lines = s.jsonl()
+        path = s.write(self.dir / "every-run", [x for i, x in enumerate(lines) if i != Round106.rec(lines, '"REPLY0x"')])
+        outs = set()
+        for seed in range(8):
+            env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(self.home), "PYTHONHASHSEED": str(seed)}
+            run = subprocess.run([sys.executable, "-B", str(session.TOOL), str(path), "-o", "-", "--tools", "full"], capture_output=True, text=True, env=env, timeout=300)
+            outs.add(re.sub(r"⟦\w+⟧", "", run.stdout))
+        self.assertEqual(len(outs), 1)
+        self.assertTrue(ordered(outs.pop(), ["REPLYA0x", "REPLY0x", "PROMPT1x"]))

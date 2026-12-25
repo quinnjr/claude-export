@@ -164,6 +164,22 @@ class Round100Secrets(unittest.TestCase):
                   "+ printf %s db.example.com:5432\n+ base64\nZGIuZXhhbXBsZS5jb206NTQzMg=="):
             self.assertEqual(masked(t), t, t)
 
+    def test_round107_forms(self):
+        for t, vs in (("Recovery codes:\n- 4f7a2-9c1e8\n- 9a8b7-6c5d4 \u2014 unused\n- 1b2c3-4d5e6", ("4f7a2-9c1e8", "9a8b7-6c5d4", "1b2c3-4d5e6")),
+                      ("Recovery codes\n------\n4f7a2 9c1e8\n7b3d1 0e9f2", ("9c1e8", "0e9f2")),
+                      ("Recovery codes:\nabcd-efgh-ijkl\nmnop-qrst-uvwx", ("abcd-efgh-ijkl", "mnop-qrst-uvwx")),
+                      ('    admin_pw: str = Field(default="Velvet!Crane?Fog31")', ("Velvet!Crane?Fog31",)),
+                      ('    password: SecretStr = SecretStr("Velvet!Crane?Fog31")', ("Velvet!Crane?Fog31",)),
+                      ('    password: str = Field(\n        default="Velvet!Crane?Fog31",\n    )', ("Velvet!Crane?Fog31",)),
+                      ('    db_password: SecretStr = Field(\n        default=SecretStr("Velvet!Crane?Fog31"),\n    )', ("Velvet!Crane?Fog31",)),
+                      ("curl https://me@example.com:Hunter-Grass-88@host.example.com/", ("Hunter-Grass-88",))):
+            out = masked(t)
+            for v in vs:
+                self.assertNotIn(v, out, t)
+        for t in ("see https://me@example.com:8080/path and git@github.com:org/repo.git", "https://user@host.com/a@b",
+                  "Recovery codes:\n- dead beef", "build ids: 4f7a2 9c1e8 were fine"):
+            self.assertEqual(masked(t), t, t)
+
     def test_punctuation_kept(self):
         self.assertEqual(masked("(Xk9mPq2rT7vL) is my password"), "(%s) is my password" % ce.MASK)
         self.assertEqual(masked("Xk9mPq2rT7vL, is my password"), "%s, is my password" % ce.MASK)
