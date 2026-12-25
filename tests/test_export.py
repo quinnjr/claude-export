@@ -3,6 +3,7 @@ model, warnings, and where the export may be written."""
 
 import itertools
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -166,8 +167,11 @@ class Round100(Base):
         out, _, _ = self.run_tool(s.write(self.dir / "a", [x for i, x in enumerate(lines) if i != k]))
         for w in ("PROMPT_A", "REPLY_A", "PROMPT_B", "REPLY_B", "PROMPT_C"):
             self.assertIn(w, out)
-        self.assertNotIn("PROMPT_X", out)
-        self.assertNotIn("REPLY_X", out)
+        # (a rewind looks the same as a reply whose copy was lost: the turns
+        # are kept, with a note that they may be ones the rewind left behind)
+        self.assertIn("not among the copies", out)
+        self.assertLess(out.find("REPLY_X"), out.find("not among the copies"))
+        self.assertLess(out.find("not among the copies"), out.find("PROMPT_B"))
 
     def test_deep_subagent_record(self):
         m = Session()
@@ -744,3 +748,179 @@ class Round103(Base):
         for name, damaged in (("lost", lines[:k] + lines[k + 1 :]), ("cut", lines[:k] + [lines[k][: lines[k].index('"uuid"')]] + lines[k + 1 :])):
             body = self.body_of(s, f"search-{name}", damaged)
             self.assertTrue(ordered(body, ["SR_TITLE", "SR_INNER one", "PROMPT_B read it please", "REPLY_B read"]), name)
+
+
+def copied_turns(n, prompt_first, reply=lambda i: f"REPLY{i} ok"):
+    """n turns, each prompt recorded then copied, the reply before it copied
+    after the prompt's copy (prompt_first) or before it."""
+    s = Session()
+    prev = None
+    for i in range(n):
+        s._rec("user", {"role": "user", "content": f"PROMPT{i} go"}, promptId="p")
+        if prev and not prompt_first:
+            s.copy("assistant", prev)
+        s.copy("user", [{"type": "text", "text": f"PROMPT{i} go"}])
+        if prev and prompt_first:
+            s.copy("assistant", prev)
+        prev = s.reply(reply(i))
+    return s
+
+
+class Round104(Base):
+    INTR = {"type": "text", "text": "[Request interrupted by user]"}
+
+    def body_of(self, s, name, lines, *args):
+        out, _, code = self.run_tool(s.write(self.dir / name, lines), "--tools", "full", *args)
+        self.assertEqual(code, 0, name)
+        return out[out.find("## Turn 1 "):]
+
+    def test_cut_inside_parent_written_again_in_full(self):
+        s = Session()
+        s.prompt("PROMPT0 go")
+        call = s.call("t0", "Bash", {"command": "ls"}, "RUN0 running.")
+        res = s.result("t0", "OUT0 result")
+        s.copy("assistant", call)
+        s.copy("user", [res])
+        r0 = s.reply("REPLY0 ok")
+        s._rec("user", {"role": "user", "content": "PROMPT1 go"})
+        s.copy("assistant", r0)
+        s.copy("user", [{"type": "text", "text": "PROMPT1 go"}])
+        s.reply("REPLY1 ok")
+        lines = s.jsonl()
+        k = nth_record(lines, '"tool_use"'[1:-1])
+        for cut in (30, 40, 50):
+            body = self.body_of(s, f"parent-{cut}", lines[:k] + [lines[k][:cut]] + lines[k + 1 :] + [lines[k]])
+            self.assertTrue(ordered(body, ["PROMPT0", "RUN0", "REPLY0", "PROMPT1", "REPLY1"]), cut)
+
+    def test_records_kept_when_a_reply_copy_is_lost(self):
+        for reply, start in ((lambda i: f"REPLY{i} ok", 3), (lambda i: "Done." if 1 <= i <= 3 else f"REPLY{i} ok", 5)):
+            s = copied_turns(start + 1, False, reply)
+            lines = s.jsonl()
+            k = nth_record(lines, f"PROMPT{start} go")
+            body = self.body_of(s, f"kept-{start}", lines[:k] + lines[k + 2 :])
+            words = [w for i in range(start + 1) for w in (f"PROMPT{i} go", reply(i))]
+            self.assertTrue(ordered(body, words), start)
+
+    def test_records_kept_when_a_compaction_is_lost(self):
+        summary = "This session is being continued from a previous conversation that ran out of context. The summary below covers it.\n\nSummary: set up."
+        s = Session()
+        s.prompt("PROMPTA set up")
+        ra = s.reply("REPLYA set up.")
+        s.prompt("PROMPTB more")
+        s.copy("assistant", ra)
+        s.reply("REPLYB more done")
+        s.lines.append({"parentUuid": s.last, "isSidechain": False, "type": "system", "subtype": "compact_boundary", "content": "Conversation compacted",
+                        "uuid": "00000000-0000-4000-8000-000000000900", "timestamp": "2026-01-01T01:00:00.000Z", "sessionId": s.sid, "compactMetadata": {"trigger": "auto"}})
+        s.last = "00000000-0000-4000-8000-000000000900"
+        s._rec("user", {"role": "user", "content": summary}, isCompactSummary=True)
+        s.copy("user", [{"type": "text", "text": summary}])
+        s.prompt("PROMPTC after")
+        s.reply("REPLYC done")
+        lines = s.jsonl()
+        k = next(i for i, x in enumerate(lines) if "compact_boundary" in x)
+        body = self.body_of(s, "compacted", lines[:k] + lines[k + 2 :])
+        self.assertTrue(ordered(body, ["PROMPTA", "REPLYA", "PROMPTB", "REPLYB", "PROMPTC", "REPLYC"]))
+
+    def test_interrupted_twice_without_a_call(self):
+        for x, y in (("wait, run the tests first", "actually just lint"), ("continue", "continue")):
+            s = Session()
+            s.prompt("PROMPT0 deploy")
+            r0 = s.reply("REPLY0 starting")
+            s.interrupt()
+            s._rec("user", {"role": "user", "content": x})
+            s.interrupt()
+            s._rec("user", {"role": "user", "content": y})
+            s.copy("assistant", r0)
+            s.copy("user", [self.INTR, {"type": "text", "text": x}, self.INTR, {"type": "text", "text": y}])
+            s.reply("REPLY1 lint clean.")
+            s.prompt("PROMPT2 ok")
+            s.copy("assistant", [{"type": "text", "text": "REPLY1 lint clean."}])
+            s.reply("REPLY2 bye")
+            lines = s.jsonl()
+            for k in [i for i, l in enumerate(lines) if '"uuid"' in l and (f'"content":"{x}"' in l or f'"content":"{y}"' in l)]:
+                body = self.body_of(s, f"twice-{x[:4]}-{k}", lines[:k] + lines[k + 1 :])
+                self.assertTrue(ordered(body, ["PROMPT0", "REPLY0", "[Request interrupted", x, "[Request interrupted", y, "REPLY1"]), (x, k))
+                self.assertNotIn("hold nothing more", body, (x, k))
+
+    def test_reply_copy_and_record_lost_next_to_each_other(self):
+        done = lambda i: "Done." if 1 <= i <= 3 else f"REPLY{i} ok"
+        s = copied_turns(6, True, done)
+        lines = s.jsonl()
+        k = nth_record(lines, "PROMPT3 go")
+        body = self.body_of(s, "done-pair", lines[: k + 2] + lines[k + 4 :])
+        self.assertTrue(ordered(body, [w for i in range(6) for w in (f"PROMPT{i} go", done(i))]))
+        s = copied_turns(3, True)
+        lines = s.jsonl()
+        a = next(i for i, x in enumerate(lines) if "api-request" in x and "PROMPT1 go" in x)
+        b = nth_record(lines, "REPLY1 ok")
+        body = self.body_of(s, "short", [x for i, x in enumerate(lines) if i not in (a, b)])
+        self.assertTrue(ordered(body, [w for i in range(3) for w in (f"PROMPT{i} go", f"REPLY{i} ok")]))
+        s = copied_turns(6, True)
+        lines = s.jsonl()
+        body = self.body_of(s, "first", [x for i, x in enumerate(lines) if i not in (0, 2, 4)])
+        self.assertTrue(ordered(body, [w for i in range(6) for w in (f"PROMPT{i} go", f"REPLY{i} ok")]))
+
+    def test_cut_prompt_edited_after_a_rewind(self):
+        s = series(("start the work please", "ok started the work"))
+        fork = s.last
+        s.prompt("Please fix the failing tests in the foo module now")
+        s.reply("fixed foo tests")
+        s.last = fork
+        s.prompt("Please fix the failing tests in the bar module now", copy=False)
+        s.reply("fixed bar tests, all green")
+        lines = s.jsonl()
+        k = nth_record(lines, "Please fix the failing tests in the bar module now")
+        cut = lines[k][: lines[k].index("Please fix the failing tests in the ") + len("Please fix the failing tests in the ")]
+        body = self.body_of(s, "edited", lines[:k] + [cut] + lines[k + 1 :])
+        self.assertIn("Please fix the failing tests in the", body)
+        self.assertNotIn("fixed foo tests", body)
+        self.assertTrue(ordered(body, ["start the work please", "Please fix the failing tests in the", "fixed bar tests"]))
+
+    def interrupted_turns(self, n):
+        s = series(("go", "ok"))
+        for i in range(n):
+            s.prompt(f"task number {i} please do it")
+            s.copy("assistant", [{"type": "text", "text": f"done {i - 1}" if i else "ok"}])
+            call = s.call(f"toolu_{i:06d}", "Bash", {"command": f"echo {i}"})
+            s.copy("assistant", call)
+            res = s.result(f"toolu_{i:06d}", f"{i}\n")
+            s.interrupt()
+            s.copy("user", [res, self.INTR, {"type": "text", "text": f"after interrupt {i}"}])
+            s._rec("user", {"role": "user", "content": f"after interrupt {i}"})
+            s.reply(f"done {i}")
+        return s
+
+    def check_turns(self, body, n, name):
+        for i in range(n):
+            for t in (f"task number {i} please do it", f"after interrupt {i}"):
+                self.assertEqual(len(re.findall(re.escape(t) + r"(?!\d)", body)), 1, (name, t))
+        self.assertTrue(ordered(body, [w for i in range(n) for w in (f"task number {i} please", f"echo {i}", f"after interrupt {i}", f"done {i}")]), name)
+
+    def test_damage_on_both_sides_of_merged_copies(self):
+        s = self.interrupted_turns(4)
+        lines = s.jsonl()
+        find = lambda text: next(i for i, x in enumerate(lines) if '"uuid"' in x and text in x)
+        result1 = find('"tool_use_id":"toolu_000001"')
+        call2 = find('"id":"toolu_000002"')
+        interrupt2 = next(i for i in range(call2, len(lines)) if '"uuid"' in lines[i] and "Request interrupted" in lines[i])
+        damaged = [lines[i][:42] if i == result1 else lines[i] for i in range(len(lines)) if i not in (call2, interrupt2)]
+        self.check_turns(self.body_of(s, "both-sides", damaged), 4, "both-sides")
+        result2 = find('"tool_use_id":"toolu_000002"')
+        interrupt2 = next(i for i in range(result2, len(lines)) if '"uuid"' in lines[i] and "Request interrupted" in lines[i])
+        damaged = [lines[i][: lines[i].index('"uuid"')] if i == result2 else lines[i] for i in range(len(lines)) if i != interrupt2]
+        self.check_turns(self.body_of(s, "cut-and-lost", damaged), 4, "cut-and-lost")
+
+    def test_many_records_before_one_merged_copy(self):
+        s = series(("go", "ok"))
+        for _ in range(1200):
+            s.prompt("again", copy=False)
+        s.copy("user", [{"type": "text", "text": "again"}, self.INTR, self.INTR])
+        s.reply("answer")
+        s.prompt("next one")
+        s.reply("bye")
+        lines = s.jsonl()
+        k = nth_record(lines, "next one")
+        lines[k] = lines[k][: lines[k].index("next one") + 4]
+        out, err, code = self.run_tool(s.write(self.dir / "many", lines))
+        self.assertEqual(code, 0, err[-500:])
+        self.assertNotIn("Traceback", err)

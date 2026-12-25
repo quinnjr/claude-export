@@ -119,6 +119,16 @@ class Round100Secrets(unittest.TestCase):
         for t in ("Sort keys: createdAt2024Index, updatedTimestampV2", "The recovery codes\nare printed once.", "name: str = Field(default='hello world')", "PORT = config('PORT', default='8080')"):
             self.assertEqual(masked(t), t, t)
 
+    def test_round104_forms(self):
+        for t, v in (('api_key: str = Field("%s", description="key")', "Qm7vX2pLk9RtW4zN8sYc"), ('secret_key: str = Field(default_factory=lambda: "%s")', "h8Kd92LmQp0ZxV7c"),
+                     ("+ printf '%%s:%%s' svc %s\n+ tr -d '\\n'\n+ base64 -w0\nc3ZjOk5wN1FzMlZ4", "Np7Qs2Vx"), ("backup codes:\n%s\n1029 3847", "7364 9182"),
+                     ("Recovery codes for GitHub:\n%s\nw3r8t-y6u1i", "k9x2m-p4q7z")):
+            self.assertNotIn(v, masked(t % v), t)
+        for t in ("Recovery codes\n1. ipv6\n2. utf8\n3. md5sum", "The 2fa code is handled here:\nsha256 abcd1234", "Backup code for the release:\nrelease 20241201\nbuild 4512",
+                  "backup codes:\nissue 1234", "Generate backup codes\nlinux amd64", "Recovery code flow:\n- step1\n- step2", "We store recovery codes in the table: users2fa, codes2024",
+                  "+ echo 'environment: production'\n+ base64\nZW52aXJvbm1lbnQ6IHByb2R1Y3Rpb24K", "name: str = Field('hello world')"):
+            self.assertEqual(masked(t), t, t)
+
     def test_punctuation_kept(self):
         self.assertEqual(masked("(Xk9mPq2rT7vL) is my password"), "(%s) is my password" % ce.MASK)
         self.assertEqual(masked("Xk9mPq2rT7vL, is my password"), "%s, is my password" % ce.MASK)
