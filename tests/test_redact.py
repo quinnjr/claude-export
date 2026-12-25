@@ -129,6 +129,18 @@ class Round100Secrets(unittest.TestCase):
                   "+ echo 'environment: production'\n+ base64\nZW52aXJvbm1lbnQ6IHByb2R1Y3Rpb24K", "name: str = Field('hello world')"):
             self.assertEqual(masked(t), t, t)
 
+    def test_round105_forms(self):
+        for t, vs in (("GitHub recovery codes:\n\nf2db1-9a098\nfbcda-e1bcd\nabcde-fabcd\n\nok then", ("fbcda-e1bcd", "abcde-fabcd")),
+                      ("BACKUP VERIFICATION CODES\n\n1. 2345 6789        6. 3456 7890\n\nKeep them safe.", ("2345 6789", "3456 7890")),
+                      ("My backup codes:\n\n| # | Code |\n|---|------|\n| 1 | 84729163 |\n| 2 | 29384756 |\n\nThat's all.", ("84729163", "29384756")),
+                      ("Recovery codes:\n* `4f2a1-9c3b7`\n* `8d6e0-1b5a2`", ("4f2a1-9c3b7", "8d6e0-1b5a2")),
+                      ('secret_key: SecretStr = Field(SecretStr("Hq83KdLm29PzXv"))', ("Hq83KdLm29PzXv",))):
+            out = masked(t)
+            for v in vs:
+                self.assertNotIn(v, out, t)
+        for t in ("+ echo 'http://example.com:8080'\n+ base64\naHR0cDovL2V4YW1wbGUuY29tOjgwODA=", "Recovery codes:\n| 1 | 12 |\n| 2 | 13 |"):
+            self.assertEqual(masked(t), t, t)
+
     def test_punctuation_kept(self):
         self.assertEqual(masked("(Xk9mPq2rT7vL) is my password"), "(%s) is my password" % ce.MASK)
         self.assertEqual(masked("Xk9mPq2rT7vL, is my password"), "%s, is my password" % ce.MASK)

@@ -636,6 +636,7 @@ class Round103(Base):
 
     def assert_whole(self, body, name, words=None):
         words = words or self.WORDS
+        body = re.sub(r"> ⚠️\S* ⟦\w+⟧ _The transcript ends with a record cut off as it was written[^\n]*", "", body)  # (what it holds, kept)
         self.assertTrue(ordered(body, words), (name, [body.find(w) for w in words]))
         self.assertEqual([w for w in words if body.count(w) != 1], [], name)
 
@@ -924,3 +925,354 @@ class Round104(Base):
         out, err, code = self.run_tool(s.write(self.dir / "many", lines))
         self.assertEqual(code, 0, err[-500:])
         self.assertNotIn("Traceback", err)
+
+
+class Round105(Base):
+    INTR = {"type": "text", "text": "[Request interrupted by user]"}
+
+    def body_of(self, s, name, lines, *args):
+        out, _, code = self.run_tool(s.write(self.dir / name, lines), "--tools", "full", *args)
+        self.assertEqual(code, 0, name)
+        return out[out.find("## Turn 1 "):]
+
+    @staticmethod
+    def text(t):
+        return {"type": "text", "text": t}
+
+    def test_cut_record_after_a_repeated_reply(self):
+        s = Session()
+        s.prompt("first prompt here")
+        s.reply("Done.")
+        s._rec("user", {"role": "user", "content": "second prompt here"})
+        s.copy("assistant", [self.text("Done.")])
+        s.copy("user", [self.text("second prompt here")])
+        s.reply("Done.")
+        k = len(s.lines) - 1
+        s._rec("user", {"role": "user", "content": "third prompt here"})
+        s.copy("assistant", [self.text("Done.")])
+        s.copy("user", [self.text("third prompt here")])
+        s.reply("Third answer.")
+        lines = s.jsonl()
+        lines[k] = lines[k][: lines[k].index('"type":"assistant"') + 5]
+        body = self.body_of(s, "cut-done", lines)
+        self.assertEqual(body.split("\n").count("Done."), 2)
+
+    def test_interruption_kept_when_the_session_ends_interrupted(self):
+        s = Session()
+        s.prompt("first prompt here")
+        s.reply("Done.")
+        s.copy("assistant", [self.text("Done.")])
+        s.prompt("second prompt here")
+        s.reply("Done.")
+        s.interrupt()
+        k = len(s.lines) - 1
+        s._rec("user", {"role": "user", "content": "third prompt here"})
+        s.copy("assistant", [self.text("Done.")])
+        s.copy("user", [self.INTR, self.text("third prompt here")])
+        s.reply("Third answer.")
+        s.interrupt()
+        lines = s.jsonl()
+        lines[k] = lines[k][:28]
+        body = self.body_of(s, "ends-interrupted", lines)
+        self.assertTrue(ordered(body, ["second prompt here", "Done.", "[Request interrupted", "third prompt here", "Third answer.", "[Request interrupted"]))
+        self.assertEqual(body.split("\n").count("Done."), 2)
+
+    def test_unique_reply_after_a_lost_repeated_prompt(self):
+        pairs = [("first prompt", "Alpha."), ("continue", "Beta."), ("continue", "UNIQUE reply text"), ("last prompt", "Last reply.")]
+        for reply_first in (False, True):
+            s = Session()
+            prev = None
+            for p, r in pairs:
+                s._rec("user", {"role": "user", "content": p})
+                if prev is not None and reply_first:
+                    s.copy("assistant", [self.text(prev)])
+                s.copy("user", [self.text(p)])
+                if prev is not None and not reply_first:
+                    s.copy("assistant", [self.text(prev)])
+                s.reply(r)
+                prev = r
+            lines = s.jsonl()
+            drop = {nth_record(lines, "continue", 0), nth_record(lines, "UNIQUE reply text")}
+            body = self.body_of(s, f"unique-{reply_first}", [x for i, x in enumerate(lines) if i not in drop])
+            self.assertTrue(ordered(body, [w for p in pairs for w in p]), reply_first)
+
+    def test_cut_edited_prompt_at_the_end(self):
+        s = Session()
+        s.prompt("PROMPT_ONE set up the project")
+        s.reply("REPLY_ONE set up done")
+        r1 = s.last
+        old = "please add the feature to the parser module, version X with care"
+        s._rec("user", {"role": "user", "content": old})
+        s.copy("assistant", [self.text("REPLY_ONE set up done")])
+        s.copy("user", [self.text(old)])
+        s.reply("REPLY_TWO_OLD feature X added")
+        s.last = r1
+        s._rec("user", {"role": "user", "content": "please add the feature to the parser module, version Y and tests"})
+        lines = s.jsonl()
+        lines[-1] = lines[-1][: lines[-1].index("version ") + 8]
+        body = self.body_of(s, "edited-end", lines)
+        self.assertIn("REPLY_TWO_OLD", body)
+        self.assertIn("ends with a record cut off", body)
+        self.assertIn("parser module, version", body.split("ends with a record cut off")[1])
+
+    def compacted(self, prompt_first):
+        s = Session()
+        pending = None
+
+        def copies(blocks):
+            nonlocal pending
+            if pending and not prompt_first:
+                s.copy("assistant", pending)
+            s.copy("user", blocks)
+            if pending and prompt_first:
+                s.copy("assistant", pending)
+            pending = None
+
+        def prompt(t):
+            s._rec("user", {"role": "user", "content": t}, promptId="p")
+            copies([self.text(t)])
+
+        prompt("PA set up")
+        pending = s.reply("RA set")
+        prompt("continue please")
+        s.reply("RSAME ok")
+        pending = None
+        s.lines.append({"parentUuid": None, "logicalParentUuid": s.last, "isSidechain": False, "type": "system", "subtype": "compact_boundary", "content": "Conversation compacted",
+                        "uuid": "00000000-0000-4000-8000-000000000900", "timestamp": "2026-01-01T01:00:00.000Z", "sessionId": s.sid, "compactMetadata": {"trigger": "auto"}})
+        s.last = "00000000-0000-4000-8000-000000000900"
+        summary = "This session is being continued from a previous conversation that ran out of context. The summary below covers it.\n\nSummary: set up."
+        s._rec("user", {"role": "user", "content": summary}, isCompactSummary=True)
+        s.copy("user", [self.text(summary)])
+        prompt("continue please")
+        call = s.call("t1", "Bash", {"command": "pytest"})
+        res = s.result("t1", "OUT_3passed")
+        s.copy("assistant", call)
+        s.copy("user", [res])
+        pending = s.reply("RSAME ok")
+        prompt("PZ final")
+        s.reply("RZ end")
+        return s
+
+    def test_compaction_counts(self):
+        for prompt_first in (False, True):
+            s = self.compacted(prompt_first)
+            lines = s.jsonl()
+            result = nth_record(lines, "OUT_3passed")
+            reply = nth_record(lines, "RSAME ok", 1)
+            body = self.body_of(s, f"compact-reply-{prompt_first}", [x for i, x in enumerate(lines) if i not in (result, reply)])
+            self.assertTrue(ordered(body, ["continue please", "RSAME ok", "continue please", "pytest", "OUT_3passed", "RSAME ok", "PZ final"]), prompt_first)
+            again = nth_record(lines, "continue please", 1)
+            body = self.body_of(s, f"compact-prompt-{prompt_first}", lines[:again] + lines[again + 1 :])
+            self.assertTrue(ordered(body, ["continue please", "RSAME ok", "continue please", "pytest", "RSAME ok", "PZ final"]), prompt_first)
+            summary = nth_record(lines, "This session is being continued")
+            cut = lines[:summary] + [lines[summary][: lines[summary].index("ran out of")]] + lines[summary + 1 : again] + lines[again + 1 :]
+            body = self.body_of(s, f"compact-cut-{prompt_first}", cut)
+            self.assertTrue(ordered(body, ["continue please", "RSAME ok", "continue please", "pytest", "RSAME ok", "PZ final"]), prompt_first)
+
+    def test_interrupted_reply_and_the_next_lost(self):
+        s = Session()
+        s.prompt("PA explain")
+        ra = s.reply("RA partial explanation")
+        s.interrupt()
+        s._rec("user", {"role": "user", "content": "PB shorter please"})
+        s.copy("user", [self.INTR, self.text("PB shorter please")])
+        s.copy("assistant", ra)
+        rb = s.reply("RB short")
+        s._rec("user", {"role": "user", "content": "continue please"})
+        s.copy("user", [self.text("continue please")])
+        s.copy("assistant", rb)
+        rc = s.reply("RSAME ok")
+        s._rec("user", {"role": "user", "content": "PZ final"})
+        s.copy("user", [self.text("PZ final")])
+        s.copy("assistant", rc)
+        s.reply("RZ end")
+        lines = s.jsonl()
+        drop = {nth_record(lines, "RA partial"), nth_record(lines, "RB short")}
+        body = self.body_of(s, "interrupted-pf", [x for i, x in enumerate(lines) if i not in drop])
+        self.assertTrue(ordered(body, ["PA explain", "RA partial explanation", "[Request interrupted", "PB shorter please", "RB short", "continue please", "RSAME ok", "PZ final"]))
+
+    def test_cut_reply_not_rebuilt_from_another_records_copy(self):
+        s = Session()
+        s.prompt("PA start")
+        calls = s.assistant(self.text("TXT_both"), {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls /w/a"}}, {"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "ls /w/b"}})
+        r1, r2 = s.result("t1", "OUT_a"), s.result("t2", "OUT_b")
+        s.copy("assistant", calls)
+        s.copy("user", [r1, r2])
+        prev = s.reply("RSAME ok")
+        s._rec("user", {"role": "user", "content": "continue please"})
+        s.copy("user", [self.text("continue please")])
+        s.copy("assistant", prev)
+        call = s.call("t3", "Bash", {"command": "ls /w/c"}, "TXT_c")
+        res = s.result("t3", "OUT_c")
+        s.copy("assistant", call)
+        s.copy("user", [res])
+        prev = s.reply("RSAME ok")
+        s._rec("user", {"role": "user", "content": "continue please"})
+        s.copy("user", [self.text("continue please")])
+        s.copy("assistant", prev)
+        prev = s.reply("RSAME ok")
+        s._rec("user", {"role": "user", "content": "PZ final"})
+        s.copy("user", [self.text("PZ final")])
+        s.copy("assistant", prev)
+        s.reply("RZ end")
+        lines = s.jsonl()
+        k = nth_record(lines, "TXT_c")
+        lost = nth_record(lines, "RSAME ok", 1)
+        m = lines[k].index('"message"')
+        lines[k] = lines[k][: m + (lines[k].index('"uuid"') - m) // 2]
+        body = self.body_of(s, "cut-text", lines[:lost] + lines[lost + 1 :])
+        self.assertTrue(ordered(body, ["PA start", "RSAME ok", "continue please", "TXT_c", "ls /w/c", "OUT_c", "RSAME ok", "continue please", "RSAME ok", "PZ final"]))
+        self.assertEqual(body.split("\n").count("RSAME ok"), 3)
+
+    def test_reply_copied_after_the_next_prompts_record(self):
+        s = Session()
+        s.prompt("PA go")
+        ra = s.reply("Done.")
+        s._rec("user", {"role": "user", "content": "PB more"})
+        s.copy("assistant", ra)
+        s.copy("user", [self.text("PB more")])
+        rb = s.reply("Done.")
+        s.interrupt()
+        k = len(s.lines) - 1
+        s._rec("user", {"role": "user", "content": "PC after"})
+        s.copy("assistant", rb)
+        s.copy("user", [self.INTR, self.text("PC after")])
+        s.reply("RC fin")
+        lines = s.jsonl()
+        body = self.body_of(s, "rf-done", lines[:k] + lines[k + 1 :])
+        self.assertEqual(body.split("\n").count("Done."), 2)
+        self.assertTrue(ordered(body, ["PB more", "Done.", "[Request interrupted", "PC after", "RC fin"]))
+
+    def test_prompt_cut_in_its_parent(self):
+        s = Session()
+        prev = None
+        for i, (p, r) in enumerate((("PA go", "RA ok"), ("continue", "RB ok"), ("continue", "RC ok"), ("continue", "RD ok"), ("PZ end", "RZ ok"))):
+            s._rec("user", {"role": "user", "content": p})
+            if prev:
+                s.copy("assistant", prev)
+            s.copy("user", [self.text(p)])
+            prev = s.reply(r)
+        lines = s.jsonl()
+        k = [i for i, x in enumerate(lines) if '"uuid"' in x and '"content":"continue"' in x][1]
+        lost_copy = [i for i, x in enumerate(lines) if "api-request" in x and '"text":"continue"' in x][2]
+        damaged = [x[:41] if i == k else x for i, x in enumerate(lines) if i != lost_copy]
+        body = self.body_of(s, "cut-parent", damaged)
+        self.assertTrue(ordered(body, ["PA go", "RA ok", "continue", "RB ok", "continue", "RC ok", "continue", "RD ok", "PZ end"]))
+
+    def test_lost_record_from_a_cut_copy(self):
+        s = Session()
+        s.prompt("PA go")
+        call = s.call("t1", "Bash", {"command": "ls"}, "TXT_one working")
+        res = s.result("t1", "OUT_one")
+        s.copy("assistant", call)
+        s.copy("user", [res])
+        s.reply("RA fin")
+        lines = s.jsonl()
+        rec = nth_record(lines, "TXT_one")
+        copy = next(i for i, x in enumerate(lines) if "api-request" in x and "TXT_one" in x)
+        cut = lines[copy][: lines[copy].index('"tool_use"') + 4]
+        body = self.body_of(s, "cut-copy", [cut if i == copy else x for i, x in enumerate(lines) if i != rec])
+        self.assertTrue(ordered(body, ["PA go", "TXT_one working", "ls", "OUT_one", "RA fin"]))
+
+    def test_interruption_cut_before_its_kind(self):
+        s = Session()
+        s.prompt("PA go")
+        s.reply("RA first")
+        s.interrupt()  # (an earlier interruption, its copy lost)
+        early = s.lines[-1]
+        s._rec("user", {"role": "user", "content": "PB next"})
+        ra = s.reply("RA working")
+        s.interrupt()
+        cut = s.lines[-1]
+        s._rec("user", {"role": "user", "content": "continue"})
+        s.copy("assistant", ra)
+        s.copy("user", [self.INTR, self.text("continue")])
+        s.reply("RB fin")
+        lines = s.jsonl()
+        k = next(i for i, x in enumerate(lines) if json.loads(x).get("uuid") == cut["uuid"])
+        line = lines[k]
+        for name, at in (("parent", line.index('"isSidechain"')), ("role", line.index('"content"') + 2), ("in-role", line.index('"role":"user') + 11)):
+            body = self.body_of(s, f"cut-interrupt-{name}", lines[:k] + [line[:at]] + lines[k + 1 :])
+            self.assertTrue(ordered(body, ["RA working", "[Request interrupted", "continue", "RB fin"]), name)
+
+    def test_lost_result_and_reply_before_a_prompt(self):
+        s = Session()
+        s.prompt("PA go")
+        call = s.call("t2", "Bash", {"command": "ls"}, "TXT_two")
+        res = s.result("t2", "OUT_two")
+        s.copy("assistant", call)
+        s.copy("user", [res])
+        s.reply("RSAME ok")
+        s._rec("user", {"role": "user", "content": "PZ final"})
+        s.copy("user", [self.text("PZ final")])
+        s.reply("RZ end")
+        lines = s.jsonl()
+        drop = {nth_record(lines, "OUT_two"), nth_record(lines, "RSAME ok")}
+        body = self.body_of(s, "result-and-reply", [x for i, x in enumerate(lines) if i not in drop])
+        between = body[body.find("OUT_two") : body.find("PZ final")]
+        self.assertIn("Records are missing", between)
+
+    def test_first_prompt_cut_and_its_copy_lost(self):
+        s = Session()
+        s.prompt("PA start")
+        ra = s.reply("RA one")
+        s._rec("user", {"role": "user", "content": "PB again"})
+        s.copy("user", [self.text("PB again")])
+        s.copy("assistant", ra)
+        rb = s.reply("RB two")
+        s._rec("user", {"role": "user", "content": "PZ final"})
+        s.copy("user", [self.text("PZ final")])
+        s.copy("assistant", rb)
+        s.reply("RZ end")
+        lines = s.jsonl()
+        half = lambda x: x[: x.index('"message"') + (x.index('"uuid"') - x.index('"message"')) // 2]
+        first_copy = next(i for i, x in enumerate(lines) if "api-request" in x and "PA start" in x)
+        pb = nth_record(lines, "PB again")
+        damaged = [half(x) if i in (0, pb) else x for i, x in enumerate(lines) if i != first_copy]
+        body = self.body_of(s, "first-cut", damaged)
+        self.assertNotIn("PB again", body[: body.find("RA one")])
+        self.assertTrue(ordered(body, ["RA one", "PB again", "RB two", "PZ final"]))
+
+    def test_reply_copy_after_a_later_gap(self):
+        s = Session()
+        s.prompt("PA deploy")
+        call = s.call("t1", "Bash", {"command": "make deploy"})
+        res = s.result("t1", "The user doesn't want to proceed with this tool use. The tool use was rejected.", err=True)
+        s.interrupt()
+        s._rec("user", {"role": "user", "content": "PB run tests first"})
+        k = len(s.lines) - 1
+        s.copy("assistant", call)
+        s.interrupt()
+        s._rec("user", {"role": "user", "content": "PC just lint"})
+        s.copy("user", [res, self.INTR, self.text("PB run tests first"), self.INTR, self.text("PC just lint")])
+        merged = len(s.lines) - 1
+        rc = s.reply("RC lint clean")
+        lost = len(s.lines) - 1
+        s._rec("user", {"role": "user", "content": "PZ final"})
+        s.copy("assistant", rc)
+        s.copy("user", [self.text("PZ final")])
+        s.reply("RZ end")
+        lines = s.jsonl()
+        half = lambda x: x[: x.index('"message"') + (x.index('"uuid"') - x.index('"message"')) // 2]
+        body = self.body_of(s, "later-gap", [half(x) if i == k else x for i, x in enumerate(lines) if i not in (merged, lost)])
+        self.assertTrue(ordered(body, ["make deploy", "PC just lint", "RC lint clean", "PZ final"]))
+        self.assertEqual(body.count("RC lint clean"), 1)
+
+    def test_three_lost_in_a_reply_first_file(self):
+        turns = [("PA one", "RA one"), ("PB two", "RB two"), ("PC three", "RC three"), ("PD four", "RD four"), ("PE five", "RE five")]
+        s = Session()
+        last = None
+        for prompt, reply in turns:
+            if last is not None:
+                s.copy("assistant", [self.text(last)])
+            s.prompt(prompt)
+            s.reply(reply)
+            last = reply
+        lines = s.jsonl()
+        records = [i for i, x in enumerate(lines) if '"uuid"' in x and "api-request" not in x]
+        for drop in ((2, 6, 10), (6, 10, 14)):
+            with self.subTest(drop=drop):
+                self.assertTrue(all(i in records for i in drop))
+                body = self.body_of(s, "three-lost", [x for i, x in enumerate(lines) if i not in drop])
+                self.assertTrue(ordered(body, [w for t in turns for w in t]))
+                self.assertNotIn("hold nothing more", body)
