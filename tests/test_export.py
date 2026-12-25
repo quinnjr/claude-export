@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import layouts
 import session
 from session import Session, export
 
@@ -1645,6 +1646,45 @@ class Round107(Base):
                 self.assertIn("same file", err)
                 self.assertEqual(path.stat().st_size, size)
 
+    def test_output_by_a_proc_path(self):
+        # (/proc/self/root/…: a folder by another name, the file in it
+        # replaced like any other, never written in place)
+        s = Session()
+        s.prompt("hello there")
+        s.reply("hi")
+        path = s.write(self.dir / "proc")
+        other = Session()
+        other.prompt("another session")
+        other.reply("left alone")
+        theirs = other.write(self.dir / "proc-other")
+        before = theirs.read_bytes()
+        os.link(theirs, self.dir / "linked.md")
+        (self.dir / "old.md").write_text("old text\n")
+        for name in ("linked.md", "old.md", "new.md"):
+            with self.subTest(name=name):
+                _, err, code = self.run_tool(path, "-o", f"/proc/self/root{self.dir / name}")
+                self.assertEqual(code, 0, err)
+                text = (self.dir / name).read_text()
+                self.assertTrue(text.startswith("---"), text[:40])
+                self.assertIn("hello there", text)
+                self.assertNotIn("old text", text)
+        self.assertEqual(theirs.read_bytes(), before)
+
+    def test_thinking_from_a_cut_copy(self):
+        for pf in (True, False):
+            s = Session()
+            self.send(s, "PROMPT0x", None, pf)
+            r = s.assistant({"type": "thinking", "thinking": "THINK0x musing", "signature": "sig"}, self.T("REPLY0x"))
+            self.send(s, "PROMPT1x", r, pf)
+            s.reply("FINALx")
+            lines = s.jsonl()
+            think = Round106.rec(lines, '"THINK0x musing"')
+            copy = next(i for i, x in enumerate(lines) if "api-request-blob" in x and "THINK0x" in x)
+            cut = lines[copy].index('"REPLY0x"') - 10
+            body = self.body_of(s, f"cut-thinking-t-{pf}", [x[:cut] if i == copy else x for i, x in enumerate(lines) if i != think], "--thinking")
+            self.assertTrue(ordered(body, ["PROMPT0x", "THINK0x musing", "REPLY0x", "PROMPT1x"]), body)
+            self.assertNotIn("hold nothing more", body)
+
     # (the round-107 correctness review's cases)
 
     def send(self, s, text, prev, pf, before=()):
@@ -1795,11 +1835,11 @@ class Round107(Base):
         r = s.reply("RSAME ok")
         s._rec("user", {"role": "user", "content": "continue please"}, promptId="p")
         s.copy("assistant", r)
-        s.copy("user", [self.T("continue please")])
+        s.copy("user", [layouts.T("continue please")])
         s.reply("RSAME ok")
         s._rec("user", {"role": "user", "content": "PZ final"}, promptId="p")
         s.copy("assistant", r)
-        s.copy("user", [self.T("PZ final")])
+        s.copy("user", [layouts.T("PZ final")])
         s.reply("RZ end")
         lines = s.jsonl()
         cut = {i: (lines[i].index('"message"') + lines[i].index('"uuid"')) // 2 for i in (8, 12, 13)}
@@ -1826,3 +1866,165 @@ class Round107(Base):
             outs.add(re.sub(r"⟦\w+⟧", "", run.stdout))
         self.assertEqual(len(outs), 1)
         self.assertTrue(ordered(outs.pop(), ["REPLYA0x", "REPLY0x", "PROMPT1x"]))
+
+
+class Round108(Base):
+    """Layouts of turn kinds (layouts.py) the round-108 review damaged by line:
+    None loses a line, a number cuts it there (from its end if negative)."""
+
+    body_of = Round105.body_of
+
+    def export_of(self, kinds, pf, damage, *args):
+        s, want = layouts.build(kinds, pf)
+        lines = s.jsonl()
+        out = [x if damage.get(i) is None else x[: damage[i]] for i, x in enumerate(lines) if not (i in damage and damage[i] is None)]
+        name = f"{'-'.join(kinds) or 'one'}-{'pf' if pf else 'rf'}-{'-'.join(f'{i}{c or ''}' for i, c in sorted(damage.items()))}"
+        out_text, err, code = self.run_tool(s.write(self.dir / name, out), "--tools", "full", "--thinking", *args)
+        self.assertEqual(code, 0, (name, err))
+        return out_text[out_text.find("## Turn 1 "):], want, name
+
+    def check(self, kinds, pf, damage, extra=()):
+        body, want, name = self.export_of(kinds, pf, damage)
+        want = [*want, *extra]
+        self.assertTrue(ordered(body, want), (name, [(w, body.find(w)) for w in want]))
+        self.assertNotIn("hold nothing more", body, name)
+        return body
+
+    def test_thinking_from_a_cut_copy_or_record(self):
+        self.check(["plain", "thintr"], True, {6: None, 11: -3})
+        self.check(["think"], True, {2: 230, 6: None})
+
+    def test_call_from_a_cut_record(self):
+        self.check(["queued"], False, {2: 248, 5: None})
+
+    def test_text_cut_before_its_closing_brace(self):
+        self.check(["plain", "plain"], True, {3: None, 4: 171})
+        self.check(["plain", "plain"], True, {6: None, 9: -4})
+
+    def test_reply_of_two_texts_its_copy_cut_after_the_first(self):
+        self.check(["plain", "multi"], True, {6: None, 10: -30})
+        self.check(["multi", "multi"], False, {7: None, 10: 171})
+        for cut in (171, 200):
+            self.check(["multi", "multi"], True, {7: None, 11: cut})
+
+    def test_last_prompt_from_its_only_copy(self):
+        self.check(["plain"], True, {1: None, 3: None, 5: None})
+        self.check(["plain"], False, {1: None, 3: None, 4: None})
+        self.check(["plain"], False, {1: 154, 3: 65, 4: 36})
+
+    def test_repeated_prompt_its_first_copy_lost(self):
+        for pf in (True, False):
+            body = self.check(["again", "again"], pf, {1: None, 3: None})
+            self.assertEqual(body.count("go on please"), 2, body)
+        self.check(["again", "again"], True, {1: 24, 3: None})
+
+    def test_compaction_at_the_start(self):
+        body = self.check(["compact"], True, {0: None})
+        self.assertTrue(ordered(body, ["SUMMARY0x", "PRM1x"]), body)
+        self.check(["compact"], True, {2: 197, 3: None})
+        self.check(["reject", "compact"], True, {1: None, 8: 42, 9: None})
+
+    def test_cut_first_prompt_its_copy_whole(self):
+        body, _, name = self.export_of([], True, {0: 171, 2: None})
+        self.assertIn("PRM0x ask about step 0", body, name)
+
+    def test_result_before_a_queued_prompt(self):
+        for pf in (True, False):
+            for damage in ({3: None, 4: 40}, {3: 45, 4: 40}, {3: 133, 4: None}):
+                self.check(["queued", "reject"], pf, damage)
+
+    def test_later_prompt_not_put_at_an_earlier_gap(self):
+        for pf in (True, False):
+            self.check(["reject", "plain", "intr"], pf, {4: None, 10: None, 14: 146})
+        self.check(["toolintr", "plain", "intr"], True, {4: None, 10: None, 14: 146})
+        self.check(["intr", "thintr"], True, {4: 99, 10: 1, 12: 118})
+
+    def test_turn_of_only_notes(self):
+        body, _, name = self.export_of(["plain"], True, {3: None, 5: None})
+        self.assertIn("· Note from this export ⟦", body, name)
+        self.assertNotIn("System notification ⟦", body, name)
+
+    def test_rewind_branch_point_casts_no_vote(self):
+        self.check(["par", "plain", "rewind", "thintr"], True, {17: None, 11: None, 0: None})
+
+    def test_file_of_cut_records_only(self):
+        body, _, name = self.export_of([], True, {0: 32, 1: 65, 2: 102})
+        self.assertIn("could not be read", body, name)
+        body, _, name = self.export_of([], True, {0: 142, 2: None})
+        self.assertIn("PRM0x ask about step 0", body, name)
+
+    def test_readable_part_of_cut_thinking(self):
+        s, _ = layouts.build(["think"], True)
+        lines = s.jsonl()
+        cut = lines[2].index("THK0t pondering") + len("THK0t pond")
+        body = self.body_of(s, "cut-thinking-part", [x[:cut] if i == 2 else x for i, x in enumerate(lines) if i != 6], "--thinking")
+        self.assertIn("THK0t pond…", body)
+        self.assertIn("The rest of Claude's thinking here", body)
+
+    def test_reply_said_again_both_records_lost(self):
+        # (prompt first; `continue please` said twice, the same reply after
+        # each: the first one's copy, the reply's record and the prompt said
+        # again lost; the reply's copy comes back before that prompt)
+        s = Session()
+        s.prompt("PA start the work")
+        call = s.call("t1", "Bash", {"command": "ls /w/one"})
+        res = s.result("t1", "OUT_one")
+        s.copy("assistant", call)
+        s.copy("user", [res])
+        r = s.reply("RA done one")
+        s.prompt("continue please")
+        s.copy("assistant", r)
+        call = s.call("t2", "Bash", {"command": "ls /w/two"}, "TXT_two")
+        res = s.result("t2", "OUT_two")
+        s.copy("assistant", call)
+        s.copy("user", [res])
+        r = s.reply("RSAME ok")
+        s.prompt("continue please")
+        s.copy("assistant", r)
+        r = s.reply("RSAME ok")
+        s.prompt("PZ final")
+        s.copy("assistant", r)
+        s.reply("RZ end")
+        lines = s.jsonl()
+        same = next(i for i, x in enumerate(lines) if '"text":"RSAME ok"' in x and "api-request" not in x)
+        typed = [i for i, x in enumerate(lines) if '"content":"continue please"' in x]
+        first_copy = next(i for i, x in enumerate(lines) if "api-request" in x and "continue please" in x)
+        body = self.body_of(s, "said-again", [x for i, x in enumerate(lines) if i not in {first_copy, same, typed[1]}])
+        self.assertTrue(ordered(body, ["RA done one", "continue please", "OUT_two", "RSAME ok", "continue please", "RSAME ok", "PZ final"]), body)
+
+    def test_interruption_after_a_cut_reply_bounds_its_gap(self):
+        # (the turn's own interruption, right after the gap: the far edge)
+        body = self.check(["thintr", "think", "think"], False, {2: 58, 5: None, 6: 178})
+        self.assertTrue(ordered(body, ["RPL0u half said", "PRM1x"]), body)
+
+    def cut_in(self, line, text, keep):
+        """The line cut off `keep` characters into `text`."""
+        return line[: line.index(text) + keep]
+
+    def test_reply_read_only_from_its_cut_copy(self):
+        s, _ = layouts.build(["plain", "plain"], True)
+        lines = s.jsonl()
+        out = [self.cut_in(x, "RPL1a plain", 9) if i == 9 else x for i, x in enumerate(lines) if i != 6]
+        body = self.body_of(s, "cut-copy-reply", out)
+        self.assertTrue(ordered(body, ["PRM1x ask about step 1", "RPL1a pla…", "only the start of what was said", "PRM2x"]), body)
+
+    def test_prompt_read_only_from_its_cut_copy(self):
+        s, _ = layouts.build(["plain", "plain"], True)
+        lines = s.jsonl()
+        out = [self.cut_in(x, "PRM1x ask", 12) if i == 4 else x for i, x in enumerate(lines) if i != 3]
+        body = self.body_of(s, "cut-copy-prompt", out)
+        self.assertTrue(ordered(body, ["RPL0a plain answer", "PRM1x ask ab…", "only the start of what was said", "RPL1a plain answer"]), body)
+
+    def test_result_read_only_from_its_cut_copy(self):
+        s, _ = layouts.build(["tool", "plain"], True)
+        lines = s.jsonl()
+        out = [x[:28] if i == 4 else self.cut_in(x, "OUT0c result", 8) if i == 6 else x for i, x in enumerate(lines)]
+        body = self.body_of(s, "cut-copy-result", out, "--tools", "full")
+        self.assertTrue(ordered(body, ["CMD0c", "was cut off too: what can be read of it follows", "OUT0c re…", "RPL0c done"]), body)
+
+    def test_cut_copy_of_a_text_the_file_holds_is_not_shown(self):
+        s, _ = layouts.build(["plain", "plain"], True)
+        lines = s.jsonl()
+        body = self.body_of(s, "cut-copy-held", [self.cut_in(x, "RPL0a plain", 8) if i == 5 else x for i, x in enumerate(lines)])
+        self.assertNotIn("RPL0a pl…", body)
+        self.assertNotIn("only the start of what was said", body)

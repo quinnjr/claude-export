@@ -180,6 +180,22 @@ class Round100Secrets(unittest.TestCase):
                   "Recovery codes:\n- dead beef", "build ids: 4f7a2 9c1e8 were fine"):
             self.assertEqual(masked(t), t, t)
 
+    def test_round108_forms(self):
+        for t, vs in (("recovery codes: 3f9a2\u20137c1e4, 8b2d1\u20149e4f7", ("3f9a2", "7c1e4", "8b2d1", "9e4f7")),
+                      ("recovery codes: QWER-TYUI-OPAS ZXCV-BNMQ-WERT", ("QWER-TYUI-OPAS", "ZXCV-BNMQ-WERT")),
+                      ('password = SecretStr(value="Pz9vKq2mWx7t")', ("Pz9vKq2mWx7t",)),
+                      ('client = Client(SecretStr("Pz9vKq2mWx7t"))', ("Pz9vKq2mWx7t",)),
+                      ('key = pydantic.SecretStr("Pz9vKq2mWx7t")', ("Pz9vKq2mWx7t",)),
+                      ("https://me@corp.com:hunterblue@git.example.com/x", ("hunterblue",)),
+                      ("my password: correct horse battery staple", ("correct horse battery staple",))):
+            out = masked(t)
+            for v in vs:
+                self.assertNotIn(v, out, t)
+        for t in ("See https://google.com:login@evil.com for the trick", "the password: must be long enough to hold", "my password: changed it yesterday",
+                  "steps: 2024\u20132025 plan", 'x = SecretStr("changeme")', "ABCD-EFGH-IJKL is the format", "password: stored in the vault",
+                  "password: see below for details", "Year range 1999\u20132004"):
+            self.assertEqual(masked(t), t, t)
+
     def test_punctuation_kept(self):
         self.assertEqual(masked("(Xk9mPq2rT7vL) is my password"), "(%s) is my password" % ce.MASK)
         self.assertEqual(masked("Xk9mPq2rT7vL, is my password"), "%s, is my password" % ce.MASK)
