@@ -2123,10 +2123,18 @@ def cut_batch_results(out: list[dict], i: int, copied) -> list[str]:
         return []
     nxt = out[i + 1]
     known = {x.get("uuid") for x in out if isinstance(x.get("uuid"), str)}
-    if nxt.get("type") != "user" or not only_results(nxt) or nxt.get("parentUuid") in known:
-        return []
     answered = {c for x in out for c in _tool_blocks(x, "tool_result", "tool_use_id")}
     batch = [c for x in out[max(0, i - 12) : i] if x.get("type") == "assistant" for c in _tool_blocks(x, "tool_use", "id")]
+    prev = next((x for x in reversed(out[max(0, i - 12) : i]) if x.get("type") in ("user", "assistant", "corrupt")), None)
+    if (
+        nxt.get("type") == "assistant" and isinstance(nxt.get("parentUuid"), str) and nxt["parentUuid"] not in known
+        and prev is not None and prev.get("type") == "user" and only_results(prev)
+    ):
+        # (or just after a result of the batch, before Claude's next message,
+        # whose parent is lost: the batch's last result)
+        return [c for c in batch if c not in answered and c in copied]
+    if nxt.get("type") != "user" or not only_results(nxt) or nxt.get("parentUuid") in known:
+        return []
     if not set(_tool_blocks(nxt, "tool_result", "tool_use_id")) <= set(batch):
         return []
     return [c for c in batch if c not in answered and c in copied]
@@ -2174,6 +2182,42 @@ def _fill_gaps(records: list[dict], copies: list[tuple[str, list]], start_ok: bo
             for r in rs[1:]:
                 r["parentUuid"] = rs[0]["parentUuid"]
     return out
+
+
+def _cut_prompt_from_next_copy(records: list[dict], copies: list, copy_lines: dict) -> None:
+    """A record cut before anything of it can be read, the next line a copy
+    of one prompt no record holds: that prompt's record (a prompt's copy is
+    written right after its record)."""
+    side = _file_side(records)
+    rec_lines = {r["_line"] for r in records if isinstance(r.get("_line"), int)}
+    held = {
+        k for r in records if r.get("type") in ("user", "assistant") and isinstance(r.get("message"), dict)
+        for k in _message_keys(as_str(r["message"].get("role")) or r["type"], r["message"].get("content"))
+    } | {(r.get("kind"), as_str(r.get("text")).strip()[:4000]) for r in records if r.get("type") == "corrupt" and as_str(r.get("text")).strip()}
+    by_line: dict = {}
+    for role, blocks in copies:
+        by_line.setdefault(copy_lines.get(id(blocks), -1), []).append((role, blocks))
+    for r in records:
+        if (
+            r.get("type") != "corrupt" or r.get("kind") not in ("user", "", None) or r.get("complete") or as_str(r.get("text")).strip()
+            or bool(r.get("isSidechain")) != side or not isinstance(r.get("_line"), int) or r["_line"] + 1 in rec_lines
+            or not isinstance(r.get("parentUuid"), str) or r["parentUuid"] == "damaged"
+        ):
+            continue
+        at = records.index(r)
+        prev = next((x for x in reversed(records[max(0, at - 20) : at]) if x.get("type") in ("user", "assistant", "corrupt") or _is_boundary(x)), None)
+        if prev is None or not (prev.get("type") == "assistant" or prev.get("isCompactSummary") or _is_boundary(prev)):
+            continue  # (a prompt follows Claude's message, or a compaction's summary)
+        content = (prev.get("message") or {}).get("content") if prev.get("type") == "assistant" and isinstance(prev.get("message"), dict) else None
+        if isinstance(content, list) and content and all(isinstance(b, dict) and b.get("type") in ("thinking", "redacted_thinking") for b in content):
+            continue  # (after Claude's thinking comes the rest of that message)
+        here = by_line.get(r["_line"] + 1, [])
+        if len(here) != 1 or here[0][0] != "user" or not all(isinstance(b, dict) and b.get("type") == "text" for b in here[0][1]):
+            continue
+        asked = [t for b in here[0][1] if (t := as_str(b.get("text")).strip()) and plain_prompt(("user", t[:4000]))]
+        if len(asked) == 1 and ("user", asked[0][:4000]) not in held:
+            r.update(text=asked[0], kind="user", complete=True, _from_copy=True)
+            held.add(("user", asked[0][:4000]))
 
 
 def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_ok: bool = False, only: int | None = None, copy_lines: dict | None = None) -> list[dict]:
@@ -2607,6 +2651,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
         added, parent = [], before["uuid"] if before is not None else None
         again: set = set()  # (prompts said again here, by where their copies were written)
         hidden_thinking = open_end = False
+        far_edge = None  # (a far edge that is the lost message's own copy, not a record's after the gap)
         if lo is None and start_ok and not any(main(records[j]) and records[j].get("type") in ("user", "assistant") for j in range(i)):
             lo = -1  # (lost at the very start: nothing but hooks' records before it)
         if lo is None and start_ok and copies and (
@@ -2633,7 +2678,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                              and (ks := [x for x in _message_keys(*copies[c]) if x[0] == "assistant"]) and not any(x in present for x in ks)), None) if copy_lines else None
                 if late is not None and (hi is None or (late > hi and copies[hi][0] == "user" and (hk := _message_keys(*copies[hi]))
                                                        and all(x[0] == "user" and x[1].startswith("[Request interrupted") for x in hk))):
-                    hi = late  # (past its own copy, cut short: what was left of the request)
+                    hi = far_edge = late  # (past its own copy, cut short: what was left of the request)
         if lo is None and hi is not None and copy_lines and isinstance(orphan.get("_line"), int):
             # (the copies of the messages before it cut or lost: what was
             # copied after the last of them was recorded lies in the gap)
@@ -2736,7 +2781,16 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
             if (role == "user" and lo > 0 and copies[lo - 1][0] == "user" and isinstance(damaged.get("_line"), int) and copy_lines.get(id(copies[lo - 1][1]), -1) > damaged["_line"]
                     and copy_lines.get(id(copies[lo - 1][1])) != copy_lines.get(id(copies[lo][1]))):  # (not a part of the near edge's own copy)
                 start = lo - 1  # (a file that copies a prompt before the reply it answers)
-            for k in range(start, hi + 1) if role else ():  # (from the near edge's copy: it may share it)
+            # (or to the copy of the orphan's own message, cut short: Claude's
+            # message before it may be in it)
+            own_said = [as_str(t).strip() for t in _tool_blocks(orphan, "text", "text")] if orphan.get("type") == "assistant" and main(orphan) else []
+            end = hi + 1 if own_said and hi + 1 < len(copies) and copies[hi + 1][0] == "assistant" and (any(
+                isinstance(b, dict) and b.get("type") == "text" and len(t := as_str(b.get("text")).strip()) >= 4 and own_said[0].startswith(t) and t != own_said[0] for b in copies[hi + 1][1]
+            ) or (  # (or cut right after its thinking, the rest held)
+                isinstance(copies[hi + 1][1][-1], dict) and copies[hi + 1][1][-1].get("type") == "thinking"
+                and all(x in present for b in copies[hi + 1][1][:-1] if isinstance(b, dict) for x in [_block_key("assistant", b)] if x is not None)
+            )) else hi
+            for k in range(start, end + 1) if role else ():  # (from the near edge's copy: it may share it)
                 crole, blocks = copies[k]
                 if crole != role:
                     if all(key in present for key in _message_keys(crole, blocks)):
@@ -2768,6 +2822,19 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                         continue  # (a message the file holds; not the only copy between its neighbours, no other's)
                     if not partial and k in claimed.get(_block_key(crole, b), ()):
                         continue  # (another record's own copy: `Done.` said before, copied late)
+                    if kind == "assistant" and not partial and b.get("type") == "thinking" and as_str(b.get("thinking")).strip() and (
+                        d_at := next((n for n in range(i - 1, max(-1, i - 60), -1) if records[n] is damaged), None)
+                    ) is not None:
+                        # (the record after it Claude's text, which this copy
+                        # holds right after the thinking: that thinking is it)
+                        nxt = next((x for x in records[d_at + 1 : d_at + 4] if main(x)), None)
+                        said_next = [as_str(t).strip() for t in _tool_blocks(nxt, "text", "text")] if nxt is not None and nxt.get("type") == "assistant" else []
+                        after = blocks[blocks.index(b) + 1] if blocks.index(b) + 1 < len(blocks) else None
+                        if said_next and ((isinstance(after, dict) and after.get("type") == "text" and len(as_str(after.get("text")).strip()) >= 4 and said_next[0].startswith(as_str(after.get("text")).strip())) or (after is None and k == end > hi)):
+                            mine = b
+                            damaged["_thinking_copy"] = b["thinking"]
+                            damaged["kind"] = kind = "thinking"
+                            break
                     if kind == "assistant" and not partial and b.get("type") in ("thinking", "redacted_thinking"):
                         break  # (cut before anything says what it held: its message's thinking comes first)
                     if kind == "thinking" and b.get("type") == "thinking":
@@ -2782,17 +2849,20 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                             inner = next((x for x in said[1:] if partial and x.startswith(partial)), None) if not said[0].startswith(partial) else None
                         elif not partial and kind == "user" and k == lo + 1 and hi == lo + 2:
                             mine = b  # (the only copy between its neighbours: this prompt)
-                    elif kind == "user" and not partial and b.get("type") == "tool_result":
-                        mine = b  # (cut before its content: it may be a result)
+                    elif kind == "user" and not partial and b.get("type") == "tool_result" and (damaged.get("kind") or (orphan.get("type") == "corrupt" and orphan.get("kind") == "result") or any(
+                        b.get("tool_use_id") in _tool_use_ids(r) for r in records[max(0, i - 80) : i] if main(r)
+                    )):  # (its record says it is a user's, or the call is held; not only a guess by what stands around it)
+                        mine = b  # (cut before its content: it may be a result; of a call the file holds, which notes it)
                         damaged["_covered"] = damaged["_covered_by_note"] = True  # (its call's own note says what was lost)
                     if mine is not None:
                         break
                 if mine is None:
-                    if partial:
-                        continue  # (another message of that role first: look on)
+                    if partial or (k == lo and all(key in present for key in _message_keys(crole, blocks))):
+                        continue  # (another message of that role first, or the near edge's own copy, held: look on)
                     break
                 key = _block_key(crole, mine)
-                if mine.get("type") == "text" and not damaged.get("complete") and not (partial or beside or (not partial and k == lo + 1 and hi == lo + 2)):
+                only_after = not partial and ((k == lo + 1 and hi == lo + 2) or (k == hi == lo + 1 == len(copies) - 1 and kind == "assistant"))  # (or the last copy, right after the near edge's)
+                if mine.get("type") == "text" and not damaged.get("complete") and not (partial or beside or only_after):
                     break  # (not certainly its text: left for the gap to put back)
                 used.add(id(mine))
                 if key is not None:
@@ -2803,7 +2873,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                     text = as_str(mine.get("text"))
                     present |= {("user", t.strip()[:4000]) for t, _ in unwrapped(text)}
                     text = inner or text
-                    pinned = beside or (not partial and k == lo + 1 and hi == lo + 2)  # (the only copy between its neighbours, or the part before the orphan's)
+                    pinned = beside or only_after  # (the only copy between its neighbours, or the part before the orphan's)
                     if not damaged.get("complete") and (partial or pinned):
                         damaged.update(text=text.strip(), complete=True, _from_copy=True, kind=damaged.get("kind") or kind)  # (the rest, from its copy)
                         if key is not None and key not in keys_of[id(damaged)]:
@@ -2913,7 +2983,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                     continue  # (the file holds it: an attachment before it was lost)
                 if k == typed_last:
                     continue
-                inside = lo < k < hi or (open_end and k == hi > lo)  # (the edge copies are the records around the gap)
+                inside = lo < k < hi or (open_end and k == hi > lo) or (k == far_edge == hi > lo)  # (the edge copies are the records around the gap)
                 if (
                     inside and role == "user" and (orphan.get("type") == "assistant" or only_results(orphan)) and copy_lines
                     and orphan.get("_line", 1 << 62) < copy_lines.get(id(blocks), -1) < next_gap_line
@@ -2941,6 +3011,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                 if (
                     lo < k <= hi and role == "assistant" and typed_orphan and own_copy is None and k - 1 >= max(lo, 0) and copies[k - 1][0] == "assistant"
                     and _message_keys(*copies[k - 1]) & held_before
+                    and not any(isinstance(b, dict) and b.get("type") == "tool_use" for b in copies[k - 1][1])  # (after calls, what is lost between is their results)
                 ):
                     continue  # (two of Claude's copies in a row: the prompt's copy between them, lost, is this gap's own; what follows answers it)
                 if role == "assistant" and inside and len(orphans) > 1 and copy_lines and (written := copy_lines.get(id(blocks), -1)) >= 0:
@@ -2954,7 +3025,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                         records[heard[0]]["_line"] < n < records[heard[-1]]["_line"] for n in copy_lines.values()
                     ):
                         continue
-                if role == "assistant" and k == hi and not open_end and not own and next_known is not None and any(
+                if role == "assistant" and k == hi and k != far_edge and not open_end and not own and next_known is not None and any(
                     main(records[n]) and records[n].get("type") == "user" for n in range(i, next_known)
                 ):
                     continue  # (a prompt or a result stands between: what its message lost is the next gap's)
@@ -2967,7 +3038,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                     and not any(copies[c][0] == "user" and any(plain_prompt(x) and x not in present for x in _message_keys(*copies[c])) for c in range(k + 1, hi + 1))
                 ):
                     continue  # (written after the file's last record: lost at the end, not here)
-                if k == hi and not (open_end and k == lo):
+                if k == hi and k != far_edge and not (open_end and k == lo):
                     # (the message after the gap: only what comes before its own block)
                     cut = next((n for n, b in enumerate(blocks) if holds(role, b, near_after)), None)
                     blocks = blocks[:cut] if cut is not None else blocks
@@ -3237,6 +3308,8 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                     r["parentUuid"] = parent
                     parent = r["uuid"]
         if added:
+            if isinstance(orphan.get("parentUuid"), str) and orphan["parentUuid"] != "damaged":
+                added[-1]["_stands_for"] = orphan["parentUuid"]  # (the lost record the rebuilt part ends with: its uuid)
             orphan["logicalParentUuid" if _is_boundary(orphan) and not orphan.get("parentUuid") else "parentUuid"] = parent
             inserts[i] = added
         if before is not None and (added or not orphan.get("_maybe_gap")):
@@ -3775,9 +3848,10 @@ def _reply_first(copies: list, lines: dict[int, int], records: list[dict], order
         unread_lines = {r["_line"] for r in records if r.get("type") == "corrupt" and r.get("kind") in (None, "", "assistant") and isinstance(r.get("_line"), int)}
         for k, (role, blocks) in enumerate(copies):
             line = lines.get(id(blocks), -1)
-            if role != "assistant" or line < 0 or on_line[line] != 1 or not any(isinstance(b, dict) and b.get("type") == "text" for b in blocks) or any(isinstance(b, dict) and b.get("type") in ("tool_use", "tool_result") for b in blocks):
+            cut_after_thinking = bool(blocks) and isinstance(blocks[-1], dict) and blocks[-1].get("type") == "thinking"  # (a copy cut right after its thinking)
+            if role != "assistant" or line < 0 or on_line[line] != 1 or not (cut_after_thinking or any(isinstance(b, dict) and b.get("type") == "text" for b in blocks)) or any(isinstance(b, dict) and b.get("type") in ("tool_use", "tool_result") for b in blocks):
                 continue
-            said = _said_keys(blocks)
+            said = _said_keys(blocks) or [x for b in blocks if (x := _block_key("assistant", b)) is not None and x[0] == "thinking"][:1]
             if not said:
                 continue
             if record_of(said[0], k, reply_lines, said_at) is None:
@@ -4746,6 +4820,7 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
                 r["parentUuid"] = renamed[r["parentUuid"]]
     # (a loss at the very end leaves a copy after the file's last message:
     # the copy is written before the model answers)
+    _cut_prompt_from_next_copy(out, copies, copy_lines)
     out = fill_gaps(out, copies, start_ok=began_here(path, out), end_ok=_copies_after_end(path), copy_lines=copy_lines)
     for i, r in enumerate(out):
         r["_idx"] = i
@@ -5050,6 +5125,9 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
             and isinstance(last.get("_line"), int) and any(w > last["_line"] for w in last_written)  # (copies were written after it: the session went on)
             and not last.get("_recovered") and not last.get("_from_copy")  # (a reply read back from a damaged line: its own uuid, the prompt's parent, is what was lost)
             and not (_message_keys("assistant", (last.get("message") or {}).get("content")) & sent)
+            # (after a rewind its parent is a reply put back from the copies:
+            # not when each such reply's own uuid is known, and none is it)
+            and not ((stood := {x["_stands_for"] for x in out[: out.index(r)] if x.get("_stands_for") and "assistant" in (x.get("type"), x.get("kind"))}) and r["parentUuid"] not in stood)
         ):
             r["_not_after"] = True
         elif (
@@ -7744,7 +7822,7 @@ PROSE_PASSWORD_RE = re.compile(
     r"|[ \t]+(?:(?:was|is|has[ \t]+been|have[ \t]+been|is[ \t]+now|was[ \t]+just|has[ \t]+now[ \t]+been)[ \t]+)?(?:set|changed|reset|updated|rotated|switched)[ \t]+to(?:[ \t]*:)?|[ \t]+to(?:[ \t]*:)?|(?:[ \t]+for[ \t]+[^\s:][^\n:]{0,39}|[ \t]+\([^()\n]{1,40}\))?[ \t]*:|)[ \t]+(?:\*{1,2}|_{1,2})?(?:[\"'`]|[(\[<{])?|[ \t]+\([\"'`]?(?=[^\s()]{6,64}\))))"
     r"((?<=\")[^\"\n]{6,100}(?=\")|(?<=')[^'\n]{6,100}(?=')"
     r"|(?:(?=[^\s\"'`]*\d)(?=[^\s\"'`]*[A-Za-z])|(?=[a-z]{3,12}(?:-[a-z]{3,12}){3,9}[.,;:!?)]{0,3}(?:\s|$)))[^\s\"'`]{6,64}"
-    r"(?:[ \t](?=[^\s\"'`]*\d)(?=[^\s\"'`]*[A-Za-z])[^\s\"'`]{3,30}){0,5}"
+    r"(?:[ \t](?!-)(?=[^\s\"'`]*\d)(?=[^\s\"'`]*[A-Za-z])[^\s\"'`]{3,30}){0,5}"  # (not a flag after it)
     r"|(?=[^\s\"'`]{0,40}[a-z][^\s\"'`]{0,3}[A-Z])(?=[^\s\"'`]{0,40}[A-Z][^\s\"'`]{0,3}[A-Z])[A-Za-z!@#$%^&*?+=~]{8,40})([\"'`]?)(?=[.,;:!?)\]>}*_]{0,6}(?:\s|$|\\{0,3}[\"'](?=[\s,;)\]}]|$)))"
 )
 SHELL_DEFAULT_RE = re.compile(r":?([-=+?])([^}\n]{0,300})\}")
@@ -9064,6 +9142,7 @@ def should_mask(kind: str | None, name: str, value: str, style: str) -> bool:
 # it is removed when the export is written.
 MASK_MARK = "\U000f4d53\U000f4b21"  # two supplementary private-use characters
 MASK = "[REDACTED" + MASK_MARK + "]"
+MASK_TAIL_RE = re.compile(r'("[ \t]*:[ \t]*"' + re.escape(MASK) + r')\\"(?:[^"\\\n]|\\.)*(?=")')
 # (programs a quoted command can start with, after `NAME=X `)
 COMMON_PROGRAMS = frozenset(
     "mysql mysqldump psql pg_dump pg_restore redis-cli mongo mongosh sqlite3 node npm npx pnpm yarn bun deno python python3 pip ruby bundle rails rake "
@@ -9151,6 +9230,10 @@ _CALL_PASSWORD = r"(\"[^\"\n]{4,100}\"|'[^'\n]{4,100}')"
 # `Forgot password — Sprint24` is a task, not a password.
 _NOT_TASK = "".join(rf"(?<!\b{w} )" for w in _TASK_WORDS)
 GIVEN_PASSWORD_RES = [
+    # (an ODBC connection string's password in braces, which may hold `;`)
+    *((w, re.compile(r"(?#judged)((?:^|(?<=[\s;\"']))(?i:PWD|password)[ \t]?=[ \t]?\{)([^{}\n]{4,100})(?=\})", re.M)) for w in ("PWD", "Pwd", "pwd", "assword", "ASSWORD")),
+    # (a quoted password with a quote in it written twice: `'it''s-Secret9'`)
+    ("''", re.compile(r"(?#judged)((?i:\b[\w.-]{0,40}(?:password|passwd|passphrase|pwd|secret|token))[\"']?[ \t]*(?:=|:)[ \t]*')((?:[^'\n]|''){0,100}?''(?:[^'\n]|''){0,100}?)(?='(?!'))")),
     # `BASIC_AUTH=admin:X`, `proxy_auth: "deploy:X"`
     *((w, re.compile(r"(?#judged)((?<![\w$])(?:[A-Za-z0-9]{1,30}_){1,4}" + w + r"[\"']?[ \t]*(?:=>|[:=])[ \t]*[\"']?(?!(?i:basic|digest|bearer|type|enabled|required|https?|true|false|none|null)\b)[\w.@+-]{1,60}:)(?![:/]|[\w.:]{0,80}[(<\[{])(?=[^\s\"'`]{0,90}[\d!@#%^&*])([^\s\"'`]{4,100})")) for w in ("AUTH", "auth")),
     # `- **Password** — `X``
@@ -10208,6 +10291,13 @@ class Redactor:
         return "".join(out) + text[done:]
 
     def text(self, text: str, depth: int = 0) -> str:
+        shown = self._masked(text, depth)
+        if self.enabled and MASK in shown and '\\"' in shown:
+            # (a JSON value masked up to a quote escaped in it: the rest too)
+            shown = MASK_TAIL_RE.sub(r"\1", shown)
+        return shown
+
+    def _masked(self, text: str, depth: int = 0) -> str:
         if not self.enabled or not text:
             return text
         if depth == 0 and "…" in text[-4:] and (cut := CUT_END_RE.search(text)):
@@ -10821,7 +10911,7 @@ class Redactor:
             def worded(m: re.Match) -> str:
                 def all_masked(words: str) -> str:
                     # (`password='X', port=5432`: other settings, not passwords)
-                    other = re.search(r"(?:^|[\s,;&|(\"'])[A-Za-z_][\w.-]{0,40}=(?![=\s]|$)", words)
+                    other = re.search(r"(?:^|[\s,;&|(\"'])-{0,2}[A-Za-z_][\w.-]{0,40}=(?![=\s]|$)", words)  # (or a flag: `--token=…`)
                     if other:
                         return all_masked(words[: other.start()]) + words[other.start() :] if other.start() else words
                     found = re.findall(r"[^\s,;\"'`]+", words)
@@ -12359,6 +12449,17 @@ def cmd_export(args, profiles):
                 os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
             except (OSError, ValueError):
                 pass
+        for left in (locals().get("first"), locals().get("final")):
+            # (a temporary file's unwritten bytes: dropped, not flushed again
+            # when Python closes it, which would fail the same way)
+            if left is not None and not left.closed:
+                try:
+                    nul = os.open(os.devnull, os.O_WRONLY)
+                    os.dup2(nul, left.fileno())
+                    os.close(nul)
+                    left.close()
+                except (OSError, ValueError):
+                    pass
         sys.exit(f"Cannot write {target_name}: {e.strerror or e}")
     finally:
         if sink is not None:

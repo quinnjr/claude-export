@@ -2564,7 +2564,7 @@ class Round112(Base):
         self.assertNotIn("masked", err)
         self.assertIn("RPL1 hi", out)
 
-    def built(self, kinds, pf, final_reply, damage, name, glue=()):
+    def built(self, kinds, pf, final_reply, damage, name, glue=(), extra=()):
         """kinds' layout damaged (None loses a line, a number cuts it there;
         a line in glue is written onto the next), exported alone in its folder."""
         s, want = layouts.build(kinds, pf, final_reply=final_reply)
@@ -2579,7 +2579,7 @@ class Round112(Base):
                 kept[n + 1] = (kept[n + 1][0], x + kept[n + 1][1])
             else:
                 lines.append(x)
-        out, err, code = self.run_tool(s.write(self.dir / name, lines), "--tools", "full")
+        out, err, code = self.run_tool(s.write(self.dir / name, lines), "--tools", "full", *extra)
         self.assertEqual(code, 0, err)
         return out[out.find("## Turn 1 "):], err, want
 
@@ -2766,3 +2766,88 @@ class Round113(Base):
     def test_loss_before_copies_that_cannot_be_read_noted(self):
         body, _, _ = self.built(["again", "again", "think"], True, True, {0: None, 1: 66, 2: None, 4: None, 5: 125}, "unread")
         self.assertTrue(ordered(body, ["Records are missing", "go on please", "RPL1a plain answer"]), body)
+
+
+class Round114(Base):
+    """Round 114's findings."""
+
+    built = Round112.built
+
+    def test_thinking_cut_before_its_text_record_stays_before_it(self):
+        for pf, damage in ((True, {2: 95, 4: None, 7: 231}), (False, {2: 95, 4: None, 6: 231})):
+            body, _, _ = self.built(["thintr"], pf, True, damage, f"th{pf}", extra=("--thinking",))
+            self.assertTrue(ordered(body, ["PRM0x", "THK0u musing", "RPL0u half said", "PRM1x"]), body)
+
+    def test_prompt_from_its_copy_after_a_reply_copied_after_it(self):
+        body, _, _ = self.built(["think"], True, True, {0: 57, 4: None, 6: 227}, "pc", extra=("--thinking",))
+        self.assertTrue(ordered(body, ["PRM0x", "THK0t", "RPL0t", "PRM1x ask about step 1", "RPL1z"]), body)
+
+    def test_reply_from_its_copy_its_record_cut(self):
+        for kinds, pf, damage, words in (
+            (["tool"], False, {6: None, 7: 92, 10: None}, ["OUT0c result", "RPL0c done", "PRM1x"]),
+            (["tool"], False, {6: None, 7: 92, 10: 17}, ["OUT0c result", "RPL0c done", "PRM1x"]),
+            (["tool"], True, {6: None, 7: 92, 9: 17}, ["OUT0c result", "RPL0c done", "PRM1x"]),
+            (["par"], True, {8: 154, 9: None, 11: 65}, ["OUTB0p second", "RPL0p both", "PRM1x"]),
+        ):
+            body, _, _ = self.built(kinds, pf, True, damage, f"rc{kinds[0]}{pf}{sorted(damage.items())[-1][1]}")
+            self.assertTrue(ordered(body, words), body)
+
+    def test_prompt_after_a_compaction_its_record_cut(self):
+        body, _, _ = self.built(["compact"], False, True, {2: None, 3: 63, 5: 18}, "cp")
+        self.assertTrue(ordered(body, ["SUMMARY0x", "PRM1x ask about step 1"]), body)
+
+    def test_whole_records_kept_when_a_replys_copy_is_lost(self):
+        for pf, damage in ((False, {2: None, 7: None, 9: None}), (True, {2: None, 7: None, 10: None})):
+            body, _, _ = self.built(["plain", "multi"], pf, True, damage, f"wr{pf}")
+            self.assertTrue(ordered(body, ["PRM0x", "RPL0a plain answer", "PRM1x ask about step 1", "RPLA1m first part", "PRM2x"]), body)
+
+    def test_result_rebuilt_when_its_call_record_and_copy_are_cut(self):
+        for cut in (170, 200, 240):
+            body, _, _ = self.built(["tool"], True, True, {3: 49, 4: None, 5: cut}, f"cr{cut}")
+            self.assertTrue(ordered(body, ["TXT0c running", "OUT0c result", "RPL0c done"]), body)
+            self.assertIn("⚠️", body)
+
+    def test_cut_result_after_a_batch_result_is_the_batchs_last(self):
+        body, _, _ = self.built(["par", "par"], False, True, {3: None, 6: 69, 7: 99}, "pp")
+        self.assertTrue(ordered(body, ["OUTA0p first", "OUTB0p second", "RPL0p both"]), body)
+        self.assertNotIn("could not be read", body)
+
+    def test_secret_forms_of_round_114(self):
+        r = session.load_tool().Redactor(True)
+        for line, secret in (
+            ("Server=x;Database=db;Uid=admin;Pwd={Zq8!mN#4vL};", "Zq8!mN#4vL"),
+            ("PWD={Br4ce;dPw};", "Br4ce;dPw"),
+            ("password = 'it''s-Secret9'", "Secret9"),
+            ("PASSWORD='Rt5''vB8nQ'", "vB8nQ"),
+            ('"password": "jsonPw\\"with\\\\quote12"', "quote12"),
+        ):
+            self.assertNotIn(secret, r.text(line), line)
+        for line in ("note: {braces} here", "say 'it''s fine'"):
+            self.assertEqual(r.text(line), line)
+
+    def test_flag_after_a_password_flag_keeps_its_name(self):
+        r = session.load_tool().Redactor(True)
+        shown = r.text("--password=CliPw1234 --token=CliTok5678abcd")
+        self.assertIn("--token=", shown)
+        self.assertNotIn("CliTok5678abcd", shown)
+        self.assertNotIn("CliPw1234", shown)
+
+    def test_failed_write_says_only_why(self):
+        s = Session()
+        for n in range(300):
+            s.prompt(f"PRM{n} " + "x" * 200)
+            s.reply(f"RPL{n} " + "y" * 200)
+        path = s.write(self.dir / "big")
+        out = self.dir / "out.md"
+        env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(self.home)}
+        r = subprocess.run(["sh", "-c", 'ulimit -f 20; exec "$0" -B "$1" "$2" -o "$3"', sys.executable, str(session.TOOL), str(path), str(out)], capture_output=True, text=True, env=env, timeout=60)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Cannot write", r.stderr)
+        self.assertNotIn("Exception ignored", r.stderr)
+
+    def test_cut_reply_before_a_lost_prompt_is_no_prompt(self):
+        for pf in (True, False):
+            body, _, _ = self.built(["plain", "plain"], pf, True, {2: 82, 3: None}, f"cr{pf}")
+            self.assertTrue(ordered(body, ["PRM0x", "RPL0a plain answer", "PRM1x", "RPL1a"]), body)
+        body, _, _ = self.built(["thintr", "think", "intr"], True, True, {9: 64, 10: None}, "ct", extra=("--thinking",))
+        self.assertTrue(ordered(body, ["THK1t", "RPL1t thought answer", "PRM2x"]), body)
