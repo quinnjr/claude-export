@@ -1863,7 +1863,7 @@ class Round107(Base):
         for seed in range(8):
             env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(self.home), "PYTHONHASHSEED": str(seed)}
             run = subprocess.run([sys.executable, "-B", str(session.TOOL), str(path), "-o", "-", "--tools", "full"], capture_output=True, text=True, env=env, timeout=300)
-            outs.add(re.sub(r"⟦\w+⟧", "", run.stdout))
+            outs.add(re.sub(r"⟦\w+⟧|^exported: .*$", "", run.stdout, flags=re.M))  # (the time of export can turn a minute between runs)
         self.assertEqual(len(outs), 1)
         self.assertTrue(ordered(outs.pop(), ["REPLYA0x", "REPLY0x", "PROMPT1x"]))
 
@@ -2028,3 +2028,150 @@ class Round108(Base):
         body = self.body_of(s, "cut-copy-held", [self.cut_in(x, "RPL0a plain", 8) if i == 5 else x for i, x in enumerate(lines)])
         self.assertNotIn("RPL0a pl…", body)
         self.assertNotIn("only the start of what was said", body)
+
+
+class Round109(Base):
+    """Round 109's findings."""
+
+    body_of = Round105.body_of
+
+    def plain_body(self, name, lines, s):
+        out, err, code = self.run_tool(s.write(self.dir / name, lines))
+        self.assertEqual(code, 0, (name, err))
+        return out[out.find("## Turn 1 "):]
+
+    def test_standard_output_onto_the_transcript(self):
+        s, _ = layouts.build(["plain"], True)
+        path = s.write(self.dir / "t")
+        before = path.read_bytes()
+        env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(self.home)}
+        os.makedirs(self.home, exist_ok=True)
+        for mode in ("r+b", "ab"):
+            with open(path, mode) as fh:
+                r = subprocess.run([sys.executable, "-B", str(session.TOOL), str(path), "-o", "-"], stdout=fh, stderr=subprocess.PIPE, text=True, env=env, timeout=300)
+            self.assertNotEqual(r.returncode, 0, mode)
+            self.assertIn("Refusing to overwrite the transcript", r.stderr, mode)
+            self.assertEqual(path.read_bytes(), before, mode)
+
+    def test_cut_copy_ending_after_an_escaped_backslash(self):
+        for text, keep, shown in (("path C:\\dir\\ more text here", "path C:\\\\dir\\\\", "path C:\\dir\\…"),
+                                  ("literal \\u1234 text more", "literal \\\\u12", "literal \\u12…")):
+            s, _ = layouts.build(["plain", "plain"], True)
+            lines = [x.replace("RPL1a plain answer", json.dumps(text)[1:-1]) for x in s.jsonl()]
+            out = [x[: x.index(keep) + len(keep)] if i == 9 else x for i, x in enumerate(lines) if i != 6]
+            body = self.plain_body("bs", out, s)
+            self.assertIn(shown, body, body)
+            self.assertNotIn("hold nothing more here", body)
+
+    def test_file_whose_records_are_all_cut_before_their_message(self):
+        s, _ = layouts.build([], True)
+        lines = s.jsonl()
+        body = self.plain_body("one", [lines[0][:50], lines[1]], s)
+        self.assertIn("PRM0x ask about step 0", body)
+        for pf in (True, False):
+            s, _ = layouts.build(["plain", "plain"], pf)
+            body = self.plain_body(f"all-{pf}", [x if "api-request" in x else x[:50] for x in s.jsonl()], s)
+            self.assertTrue(ordered(body, ["PRM0x", "RPL0a", "PRM1x", "RPL1a", "PRM2x"]), (pf, body))
+
+    def test_compaction_boundary_and_copies_only(self):
+        s, _ = layouts.build(["compact", "plain"], True)
+        lines = s.jsonl()
+        keep = [x for x in lines if "compact_boundary" in x or "api-request" in x]
+        out, err, code = self.run_tool(s.write(self.dir / "cmp", keep))
+        self.assertEqual(code, 0, err)
+
+    def test_cut_list_result_copy(self):
+        s, _ = layouts.build(["tool", "plain"], True)
+        lines = s.jsonl()
+        lines[6] = lines[6].replace('"content":"OUT0c result"', '"content":[{"type":"text","text":"OUT0c result"}]')
+        out = [x[:28] if i == 4 else x[: x.index("OUT0c result") + 8] if i == 6 else x for i, x in enumerate(lines)]
+        body = self.body_of(s, "cut-list-result", out)
+        self.assertTrue(ordered(body, ["CMD0c", "was cut off too", "OUT0c re…"]), body)
+
+    def test_cut_text_note_follows_its_message(self):
+        s, _ = layouts.build(["plain", "plain"], True)
+        lines = s.jsonl()
+        out = [x[: x.index("RPL1a plain") + 9] if i == 9 else x for i, x in enumerate(lines) if i != 6]
+        body = self.plain_body("note", out, s)
+        at = body.index("RPL1a pla…")
+        note = body.index("is only the start of what was said")
+        self.assertLess(at, note)
+        self.assertNotIn("## Turn", body[at:note])
+
+    def test_cut_secret_in_a_copy_masked(self):
+        s, _ = layouts.build(["plain", "plain"], True)
+        lines = [x.replace("RPL1a plain answer", "export AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY") for x in s.jsonl()]
+        out = [x[: x.index("wJalrXUtnF") + 10] if i == 9 else x for i, x in enumerate(lines) if i != 6]
+        body = self.plain_body("cut-secret", out, s)
+        self.assertNotIn("wJalrXUtnF", body)
+        self.assertIn("AWS_SECRET_ACCESS_KEY=[REDACTED", body)
+
+    def damaged_body(self, kinds, pf, damage, name):
+        """kinds' layout damaged: None loses a line, a number cuts it there,
+        (text, n) cuts it n characters into text."""
+        s, _ = layouts.build(kinds, pf)
+        out = []
+        for i, x in enumerate(s.jsonl()):
+            d = damage.get(i, "keep")
+            if d is None:
+                continue
+            if isinstance(d, tuple):
+                x = x[: x.index(d[0]) + d[1]]
+            elif d != "keep":
+                x = x[:d]
+            out.append(x)
+        out_, err, code = self.run_tool(s.write(self.dir / name, out), "--tools", "full", "--thinking")
+        self.assertEqual(code, 0, (name, err))
+        return out_[out_.find("## Turn 1 "):]
+
+    def assert_in_order(self, body, words):
+        self.assertTrue(ordered(body, words), body)
+        self.assertEqual([w for w in words if body.count(w) != 1], [], body)
+
+    def test_cut_last_record_and_lost_reply(self):
+        body = self.damaged_body(["plain"], True, {2: None, 3: None, 6: 10}, "f1")
+        self.assert_in_order(body, ["PRM0x", "RPL0a", "PRM1x"])
+
+    def test_reply_kept_after_its_prompt_beside_a_gap(self):
+        for pf in (True, False):
+            body = self.damaged_body(["intr", "plain"], pf, {3: None, 7: None, 8: None}, f"f2-{pf}")
+            self.assert_in_order(body, ["PRM0x", "RPL0i", "PRM1x", "RPL1a", "PRM2x"])
+        body = self.damaged_body(["plain", "plain"], True, {2: 170, 6: None, 7: None}, "f8")
+        self.assert_in_order(body, ["PRM0x", "RPL0a", "PRM1x", "RPL1a", "PRM2x"])
+
+    def test_summary_after_a_later_compaction_kept_there(self):
+        body = self.damaged_body(["think", "rewind", "intr", "compact"], True, {3: None, 4: 111, 10: None}, "f3")
+        self.assert_in_order(body, ["PRM2x", "RPL2i", "SUMMARY3x", "PRM4x", "RPL4z"])
+
+    def test_cut_copy_of_a_turns_first_block(self):
+        body = self.damaged_body(["thintr"], True, {2: None, 7: ("THK0u musing", 40)}, "f4a")
+        self.assert_in_order(body, ["PRM0x", "THK0u musing", "RPL0u", "PRM1x"])
+        body = self.damaged_body(["reject"], True, {2: None, 8: ("TXT0r deleting", 30)}, "f4b")
+        self.assert_in_order(body, ["PRM0x", "TXT0r deleting", "CMD0r", "PRM1x"])
+        body = self.damaged_body(["toolintr"], True, {2: None, 8: ("TXT0k waiting", 11)}, "f4c")
+        self.assert_in_order(body, ["PRM0x", "TXT0k waiti…", "CMD0k", "PRM1x"])
+
+    def test_cut_copy_whose_start_another_message_shares(self):
+        s = Session()
+        s.prompt("PRM0x first question")
+        r = s.reply("Let me check the code paths first.")
+        s.prompt("PRM1x second question")
+        s.copy("assistant", r)
+        r = s.reply("Let me check the config instead.")
+        s.prompt("PRM2x third question")
+        s.copy("assistant", r)
+        s.reply("RPL2z the end")
+        lines = s.jsonl()
+        lost = next(i for i, x in enumerate(lines) if "config instead" in x and "api-request" not in x)
+        cut = next(i for i, x in enumerate(lines) if "config instead" in x and "api-request" in x)
+        out = [x[: x.index("Let me check the c") + 18] if i == cut else x for i, x in enumerate(lines) if i != lost]
+        body = self.plain_body("f5", out, s)
+        self.assert_in_order(body, ["PRM1x", "Let me check the c…", "PRM2x"])
+
+    def test_cut_thinking_record_shown_whole_from_its_copy_once(self):
+        body = self.damaged_body(["thintr"], False, {0: None, 2: 211}, "f7")
+        self.assertEqual(body.count("THK0u mu"), 1, body)
+
+    def test_reply_after_a_rewind_whose_abandoned_prompt_is_lost(self):
+        body = self.damaged_body(["plain", "multi", "rewind", "plain"], True, {3: None, 10: None}, "f9")
+        self.assert_in_order(body, ["PRM0x", "RPL0a", "PRM3x", "RPL3a", "PRM4x"])

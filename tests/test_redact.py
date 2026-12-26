@@ -196,6 +196,31 @@ class Round100Secrets(unittest.TestCase):
                   "password: see below for details", "Year range 1999\u20132004"):
             self.assertEqual(masked(t), t, t)
 
+    def test_round109_forms(self):
+        for t, vs in (("export AWS_SECRET_ACCESS_KEY=wJalrXUtnF…", ("wJalrXUtnF",)),
+                      ('{"token": "9f8e7d6c5b4a3928…', ("9f8e7d6c5b4a3928",)),
+                      ("token ghp_AbCdEfGhIjKl…", ("AbCdEfGhIjKl",)),
+                      ('password = "Hx9qL…', ("Hx9qL",)),
+                      ("postgres://admin:Sup3rS3c…", ("Sup3rS3c",)),
+                      ("Authorization: Bearer abcd12…", ("abcd12",)),
+                      ("Wi-Fi password: purple monkey dishwasher lamp", ("purple monkey",)),
+                      ("password for the db: purple monkey dishwasher lamp", ("purple monkey",)),
+                      ("my passphrase is purple monkey dishwasher lamp", ("purple monkey",)),
+                      ("recovery codes: ABCDE\u201312345 FGHIJ\u201367890", ("ABCDE", "67890")),
+                      ("recovery codes: ABCDE\u2014FGHIJ", ("ABCDE",)),
+                      ("postgres://svc@team@corp:Pw9xQ7mZk2@db/x", ("Pw9xQ7mZk2",)),
+                      ("SecretBytes(b'Kq8zN2pW7vLm')", ("Kq8zN2pW7vLm",))):
+            out = masked(t)
+            for v in vs:
+                self.assertNotIn(v, out, t)
+            if t.endswith("…"):
+                self.assertTrue(out.endswith(ce.MASK + "…"), out)
+        for t in ("and then we went home…", "see commit 3f2a9c…", "the build at https://ci.example.com/job/12…", "version 1.2.3…",
+                  "the password is never sent over http", "The password is stored in the vault", "Password for the db: see the vault entry",
+                  "Forgot password: send them the reset email", "recovery codes: build-12345 is the ticket", "x = SecretBytes(data)",
+                  "git@github.com:org/repo.git"):
+            self.assertEqual(masked(t), t, t)
+
     def test_punctuation_kept(self):
         self.assertEqual(masked("(Xk9mPq2rT7vL) is my password"), "(%s) is my password" % ce.MASK)
         self.assertEqual(masked("Xk9mPq2rT7vL, is my password"), "%s, is my password" % ce.MASK)
