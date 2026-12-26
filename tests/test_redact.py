@@ -293,3 +293,20 @@ class Round110Secrets(unittest.TestCase):
             ["my passphrase is purple monkey dishwasher", "my passphrase is CorrectHorseBatteryStaple", "password: correct horse battery staple"],
             ["the passphrase is still being changed", "My passphrase is too long", "passphrase is stored elsewhere now", "password: purple monkey dishwasher"],
         )
+
+
+class Round111Secrets(unittest.TestCase):
+    def test_hex_keys_of_few_digits_in_a_list(self):
+        for h in ("ddbfaecabd4eee1f", "fadebcafe2bdacef", "eeaf1bcdadfe9bca"):
+            out = masked("API keys for staging: Kk8zLm3PaB3dE5fG, %s" % h)
+            self.assertNotIn(h, out)
+        self.assertIn("2024010112345678", masked("API keys for staging: 2024010112345678"))
+
+    def test_forms(self):
+        for text in ["Your recovery codes:\nQWERT-YUIOP\nASDFG-HJKLZ\nPOIUY-TR…", "The passphrase: correct horse battery staple, keep it safe",
+                     "passphrase = correct horse battery staple", '{"private_key": "%s"}' % rand(5000), "client-key-data: %s" % rand(4400)]:
+            out = masked(text)
+            self.assertIn("[REDACTED", out, text[:60])
+            self.assertNotIn("POIUY-TR", out)
+        for text in ["see ticket PROJ-12…", "release v1.2-rc…", "the passphrase is still being changed, sorry", "password: keep it safe, okay"]:
+            self.assertEqual(masked(text), text)

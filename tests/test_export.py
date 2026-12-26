@@ -2287,3 +2287,198 @@ class Round110(Base):
 
     def test_first_turn_lost_before_a_compaction_and_the_prompt_after_it_cut(self):
         self.assert_rebuilt(["plain", "compact"], False, {0: None, 2: None, 6: 125}, "a9", gone=("RPL0a plain answer",))
+
+
+class Round111(Base):
+    """Round 111's findings."""
+
+    body_of = Round105.body_of
+    export_into = Round110.export_into
+    damaged_body = Round110.damaged_body
+    assert_rebuilt = Round110.assert_rebuilt
+
+    @staticmethod
+    def cut(lines, damage):
+        out = []
+        for i, x in enumerate(lines):
+            d = damage.get(i, "keep")
+            if d is None:
+                continue
+            if isinstance(d, tuple):
+                x = x[: x.index(d[0]) + d[1]]
+            elif d != "keep":
+                x = x[:d]
+            out.append(x)
+        return out
+
+    def subagent_body(self, kinds, pf, damage, name):
+        """kinds' layout as a subagent's transcript, damaged, under a whole session."""
+        s, want = layouts.build(kinds, pf)
+        for r in s.lines:
+            if r.get("type") != "api-request-blob":
+                r["isSidechain"], r["agentId"] = True, "a1"
+        m = Session(sid="22222222-2222-4222-8222-222222222222")
+        m.prompt("MAINPROMPT research X")
+        call = m.call("tk", "Task", {"description": "look up X", "prompt": "Find X", "subagent_type": "general-purpose"})
+        res = m.result("tk", "X is 42", toolUseResult={"agentId": "a1", "status": "completed"})
+        m.copy("assistant", call)
+        m.copy("user", [res])
+        m.reply("MAINREPLY found")
+        path = m.write(self.dir / name)
+        sub = path.with_suffix("") / "subagents" / "agent-a1.jsonl"
+        sub.parent.mkdir(parents=True)
+        sub.write_text("".join(x + "\n" for x in self.cut(s.jsonl(), damage)))
+        out, err, code = self.run_tool(path, "--tools", "full", "--thinking", "--subagents")
+        self.assertEqual(code, 0, (name, err))
+        body = out[out.find("MAINREPLY found"):]
+        return body[body.find("Subagent turn 1"):], want
+
+    def test_rewound_branch_keeps_its_intact_turns(self):
+        self.assert_rebuilt(["intr", "plain", "plain", "plain", "rewind"], True, {2: None, 7: (',"type":"assistant"', 0), 8: None}, "b1")
+
+    def test_prompt_lost_with_its_reply_after_an_interruption(self):
+        self.assert_rebuilt(["intr", "again", "again"], False, {3: None, 7: None, 8: None}, "b2")
+        self.assert_rebuilt(["intr", "plain"], True, {2: None, 7: None, 8: None}, "b3")
+        self.assert_rebuilt(["compact", "plain", "plain"], True, {1: None, 5: None, 6: None}, "b3b")
+
+    def test_rewind_with_its_first_prompt_cut(self):
+        self.assert_rebuilt(["rewind"], True, {0: ("ask about", 0), 2: None}, "b4", gone=("RPL1z the end",))
+
+    def test_reply_of_two_parts_one_recorded_before_the_prompts_copy(self):
+        self.assert_rebuilt(["multi", "toolintr"], True, {2: None, 4: None, 7: None, 8: None}, "b5")
+
+    def test_calls_made_at_once_one_cut_at_its_uuid(self):
+        s, _ = layouts.build(["par"], True)
+        lines = self.cut(s.jsonl(), {3: ('"uuid":"', 8), 4: 93, 6: 113})
+        out, err, code = self.run_tool(s.write(self.dir / "b6", lines), "--tools", "full")
+        self.assertEqual(code, 0, err)
+        self.assertIn("/f/B0p", out)
+        self.assertIn("OUTB0p second", out)
+        self.assertTrue(ordered(out, ["OUTA0p first", "OUTB0p second", "RPL0p both"]), out)
+
+    def test_cut_result_of_calls_made_at_once_before_a_compaction(self):
+        self.assert_rebuilt(["par", "compact"], True, {5: 24, 11: None, 13: 38, 15: None}, "b7", gone=("RPL2z the end",))
+
+    def test_subagent_reply_cut_after_an_interruption(self):
+        body, want = self.subagent_body(["plain", "intr", "plain"], True, {6: None, 7: 250}, "b8")
+        self.assertTrue(ordered(body, want), body)
+
+    def test_subagent_interruption_headed_as_the_human(self):
+        body, _ = self.subagent_body(["plain", "intr", "plain"], True, {}, "b8h")
+        at = body.find("[Request interrupted by user]")
+        self.assertGreater(at, 0, body)
+        self.assertIn("User (the human)", body[body.rfind("### Subagent turn", 0, at):at])
+
+    def test_queued_prompt_whose_record_was_cut(self):
+        self.assert_rebuilt(["queued"], True, {3: None, 4: 125}, "b9")
+
+    def test_subagent_first_prompt_cut_before_a_compaction(self):
+        body, want = self.subagent_body(["image", "compact"], False, {0: 60, 2: None}, "b10")
+        self.assertTrue(ordered(body, [w for w in want if w != "RPL0a plain answer"]), body)
+
+    def test_end_lost_after_every_record_but_the_first(self):
+        self.assert_rebuilt(["plain"], False, {1: None, 3: None, 4: None, 6: None}, "b11", gone=("RPL1z the end",))
+
+    def test_prompts_cut_in_their_copies(self):
+        self.assert_rebuilt(["image"], True, {0: 25, 1: 129, 2: 36, 3: None}, "b12", gone=("PRM0x ask about step 0",))
+        self.assert_rebuilt(["plain"], True, {0: 270, 1: 37, 2: 122, 3: None, 4: 166}, "b12b", gone=("PRM1x ask about step 1",))
+        self.assertIn("PRM1x ask about st…", self.damaged_body(["plain"], True, {0: 270, 1: 37, 2: 122, 3: None, 4: 166}, "b12b2"))
+        self.assert_rebuilt(["again"], False, {0: 51, 2: None, 3: None, 5: 70}, "b12c", gone=("PRM1x ask about step 1",))
+
+    def test_compaction_then_a_tool_turn_lost(self):
+        self.assert_rebuilt(["compact", "tool"], True, {1: None, 4: None, 5: None}, "b13")
+
+    def test_result_whose_call_could_not_be_read(self):
+        body = self.damaged_body(["tool"], True, {3: 46, 4: 138, 5: 178}, "b14")
+        self.assertIn("OUT0c result", body)
+        self.assertIn("the tool call this result answers could not be read", body)
+        self.assert_rebuilt(["tool"], True, {3: 46, 4: 138, 5: 178}, "b14b", gone=("CMD0c",))
+
+    def test_reply_copied_late_after_a_summary_and_a_prompt_of_no_copy(self):
+        self.assert_rebuilt(["compact", "plain", "plain"], True, {4: None, 5: None}, "b15")
+
+    def test_first_prompts_own_cut_record_is_no_message_before_it(self):
+        self.assert_rebuilt(["plain", "plain", "plain"], True, {0: ('"content":"PRM0x', 13), 2: ('"content":[', 6), 4: None}, "b16")
+
+    def test_summary_rebuilt_at_the_start_said_not_to_be_the_users(self):
+        sid = "33333333-3333-4333-8333-333333333333"
+        lines = [
+            json.dumps({"parentUuid": None, "logicalParentUuid": "x", "isSidechain": False, "type": "system", "subtype": "compact_boundary", "content": "Conversation compacted",
+                        "uuid": "00000000-0000-4000-8000-000000000901", "timestamp": "2026-01-01T00:00:01.000Z", "sessionId": sid, "cwd": "/w/p"}),
+            json.dumps({"type": "api-request-blob", "sessionId": sid, "hash": "h", "message": {"role": "user", "content": [
+                {"type": "text", "text": "This session is being continued from a previous conversation that ran out of context. SUMTEXT body."}]}}),
+        ]
+        path = self.dir / "sum" / f"{sid}.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text("\n".join(lines) + "\n")
+        out, err, code = self.run_tool(path)
+        self.assertEqual(code, 0, err)
+        self.assertIn("SUMTEXT body.", out)
+        self.assertIn("not the user's words", out)
+
+    def nested(self):
+        s, _ = layouts.build(["plain"], True)
+        path = s.write(self.dir / "nest")
+        folder = path.with_suffix("")
+        sub = folder / "subagents" / "wf1" / "agent-b2.jsonl"
+        sub.parent.mkdir(parents=True)
+        sub.write_text("".join(x.replace('"isSidechain":false', '"isSidechain":true') + "\n" for x in s.jsonl()))
+        saved = folder / "tool-results" / "toolu_1.txt"
+        saved.parent.mkdir()
+        saved.write_text("saved output\n")
+        return path, sub, saved
+
+    def test_output_onto_a_file_of_the_session_refused(self):
+        path, sub, saved = self.nested()
+        link = self.dir / "hard.md"
+        os.link(path, link)
+        before = {p: p.read_bytes() for p in (path, sub, saved)}
+        self.assertNotEqual(self.export_into(sub, link, None, "-o", "-"), 0)  # (a nested subagent's session, hard-linked)
+        self.assertNotEqual(self.export_into(sub, None, link, "-o", str(self.dir / "n.md")), 0)
+        self.assertNotEqual(self.export_into(path, saved, None, "-o", "-"), 0)  # (a saved tool output)
+        self.assertNotEqual(self.export_into(path, None, saved, "-o", str(self.dir / "n2.md")), 0)
+        for p, b in before.items():
+            self.assertEqual(p.read_bytes(), b, p)
+        plain = self.dir / "plain.md"
+        self.assertEqual(self.export_into(path, plain, self.dir / "err.txt", "-o", "-"), 0)  # (an ordinary file still works)
+        self.assertIn("PRM0x", plain.read_text())
+
+    def test_nested_subagent_reads_its_sessions_saved_outputs(self):
+        s = Session()
+        s.prompt("PRM1 run it")
+        s.call("toolu_P", "Bash", {"command": "big"}, "TXT1 running")
+        path = s.write(self.dir / "saved")
+        folder = path.with_suffix("")
+        (folder / "tool-results").mkdir(parents=True)
+        (folder / "tool-results" / "toolu_P.txt").write_text("FULLSAVED_OUTPUT_LINE\n")
+        s.result("toolu_P", f"<persisted-output>\nOutput too large. Full output saved to: {folder / 'tool-results' / 'toolu_P.txt'}\n\nPreview (first 2KB):\nPREVIEWONLY\n</persisted-output>")
+        s.reply("RPL1 done")
+        sub = folder / "subagents" / "wf1" / "agent-b2.jsonl"
+        sub.parent.mkdir(parents=True)
+        sub.write_text("".join(x + "\n" for x in s.jsonl()))
+        out, err, code = self.run_tool(sub, "--tools", "full")
+        self.assertEqual(code, 0, err)
+        self.assertIn("FULLSAVED_OUTPUT_LINE", out)
+
+    def test_cut_result_copy_with_its_type_after_its_content(self):
+        text = "RESULTSTART " + " ".join(f"w{i}" for i in range(300))
+        for order in (("content", "type", "tool_use_id"), ("tool_use_id", "content", "type"), ("content", "tool_use_id", "type"), ("type", "content", "tool_use_id")):
+            for listy in (False, True):
+                s = Session()
+                s.prompt("PRM1 run it")
+                s.call("toolu_A", "Bash", {"command": "echo hi"}, "TXT1 running")
+                blk = {"type": "tool_result", "tool_use_id": "toolu_A", "content": [{"type": "text", "text": text}] if listy else text}
+                s._rec("user", {"role": "user", "content": [blk]})
+                rec = len(s.lines) - 1
+                s.copy("assistant", [{"type": "text", "text": "TXT1 running"}, {"type": "tool_use", "id": "toolu_A", "name": "Bash", "input": {"command": "echo hi"}}])
+                s.copy("user", [{k: blk[k] for k in order}])
+                cut = len(s.lines) - 1
+                s.reply("RPL1 done")
+                s.prompt("PRM2 next")
+                s.reply("RPL2 end")
+                lines = s.jsonl()
+                lines[cut] = lines[cut][: lines[cut].index("w150 ") + 4]
+                del lines[rec]
+                out, err, code = self.run_tool(s.write(self.dir / "ko", lines), "--tools", "full")
+                self.assertEqual(code, 0, err)
+                self.assertIn("w149 w150…", out, (order, listy))
