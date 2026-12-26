@@ -2631,3 +2631,138 @@ class Round112(Base):
     def test_copy_written_onto_a_copy_cut_before_anything_could_be_read(self):
         body, _, _ = self.built(["toolintr", "image"], False, False, {10: None, 11: 28}, "c8", glue=(11,))
         self.assertTrue(ordered(body, ["PRM1x ask about step 1", "RPL1a plain answer", "PRM2x ask about step 2"]), body)
+
+
+class Round113(Base):
+    """Round 113's findings."""
+
+    def tools_session(self):
+        s = Session()
+        s.prompt("PROMPT0 please")
+        s.call("toolu_1", "Bash", {"command": "ls"}, text="RUN0 now")
+        s.result("toolu_1", "file-a")
+        s.reply("DONE0 ok")
+        s.prompt("PROMPT1 please")
+        s.reply("DONE1 ok")
+        s.prompt("FINAL prompt")
+        s.reply("FINAL ok")
+        return s
+
+    def test_another_file_quoting_a_lost_records_uuid_is_no_earlier_session(self):
+        s = self.tools_session()
+        lines = s.jsonl()[1:]  # (the first prompt's record lost; its copy kept)
+        path = s.write(self.dir / "q", lines)
+        other = Session(sid="22222222-2222-4222-8222-222222222222")
+        other.prompt("grep the transcript")
+        other.call("toolu_9", "Bash", {"command": "grep uuid"})
+        other.result("toolu_9", '{"uuid":"00000000-0000-4000-8000-000000000001","type":"user"}')
+        other.reply("found it")
+        for r in other.lines:  # (uuids of its own)
+            for k in ("uuid", "parentUuid"):
+                if isinstance(r.get(k), str):
+                    r[k] = "9" + r[k][1:]
+        other.write(self.dir / "q")
+        out, err, code = self.run_tool(path)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(ordered(out, ["PROMPT0 please", "RUN0 now"]), out)
+        self.assertIn("lost whole", err)
+
+    def test_a_fork_holding_the_lost_first_record_is_named(self):
+        s = self.tools_session()
+        path = s.write(self.dir / "f", s.jsonl()[1:])
+        fork = Session(sid="22222222-2222-4222-8222-222222222222")
+        fork.lines = [dict(r, sessionId=fork.sid) for r in s.lines]
+        fork.write(self.dir / "f")
+        out, err, code = self.run_tool(path)
+        self.assertEqual(code, 0, err)
+        self.assertIn("another session's file, 22222222-2222-4222-8222-222222222222", out)
+
+    def test_records_written_before_their_parents(self):
+        s = self.tools_session()
+        lines = s.jsonl()
+        def at(text):
+            return next(i for i, x in enumerate(lines) if text in x and '"api-request-blob"' not in x)
+        for a, b, words in (
+            (at("FINAL ok"), at("FINAL prompt"), ["DONE1 ok", "FINAL prompt", "FINAL ok"]),
+            (at("DONE0 ok"), at("PROMPT1 please"), ["RUN0 now", "DONE0 ok", "PROMPT1 please", "DONE1 ok"]),
+        ):
+            swapped = list(lines)
+            swapped[a], swapped[b] = swapped[b], swapped[a]
+            out, err, code = self.run_tool(s.write(self.dir / f"sw{a}", swapped))
+            self.assertEqual(code, 0, err)
+            self.assertTrue(ordered(out[out.find("## Turn 1 "):], words), out)
+
+    def test_server_tool_results_shown_in_full(self):
+        s = Session()
+        s.prompt("U1 hello", copy=False)
+        s.lines[-1]["message"]["content"] = [{"type": "text", "text": "U1 hello"}, {"type": "mystery", "text": "U4 mystery"}]
+        s.assistant(
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "code_execution", "input": {"code": "print(1)"}},
+            {"type": "code_execution_tool_result", "tool_use_id": "srvtoolu_1", "content": {"type": "code_execution_result", "stdout": "A2 stdout", "stderr": "A2b stderr", "return_code": 0}},
+            {"type": "web_fetch_tool_result", "tool_use_id": "srvtoolu_2", "content": {"type": "web_fetch_result", "url": "https://x.example", "content": {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "A3 fetched body"}}}},
+            {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_3", "content": {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}},
+            {"type": "weird_new_block", "text": "A7 weird"},
+            {"type": "text", "text": "A8 done"},
+        )
+        out, err, code = self.run_tool(s.write(self.dir / "srv"), "--tools", "full")
+        self.assertEqual(code, 0, err)
+        for t in ("U4 mystery", "A2 stdout", "A2b stderr", "A3 fetched body", "max_uses_exceeded", "A7 weird", "A8 done"):
+            self.assertIn(t, out)
+
+    def test_value_after_a_yaml_tag_masked(self):
+        r = session.load_tool().Redactor(True)
+        for line in ("SECRET: !!str Yt5kM9pRw3Qx", "password: !vault Ab3dEf9hJk2"):
+            self.assertNotIn(line.split()[-1], r.text(line))
+        self.assertEqual(r.text("note: !!str hello world"), "note: !!str hello world")
+
+    def test_refusing_a_subagent_file_does_not_call_it_the_exported_one(self):
+        s = self.tools_session()
+        path = s.write(self.dir / "sa")
+        sub = path.parent / path.stem / "subagents"
+        sub.mkdir(parents=True)
+        agent = Session(side=True)
+        agent.prompt("AGT task")
+        agent.reply("AGT done")
+        target = sub / "agent-x.jsonl"
+        target.write_text("".join(x + "\n" for x in agent.jsonl()))
+        before = target.read_bytes()
+        out, err, code = self.run_tool(path, "-o", target)
+        self.assertNotEqual(code, 0)
+        self.assertIn("a transcript of the session being exported", err)
+        self.assertNotIn("the transcript being exported", err)
+        self.assertEqual(target.read_bytes(), before)
+
+    built = Round112.built
+
+    def test_copies_of_a_later_gap_kept_out_of_an_earlier_one(self):
+        for kinds, pf, final, damage, words in (
+            (["par"], False, True, {0: None, 4: None, 5: None, 6: None, 7: None}, ["PRM0x", "TXT0p reading", "OUTA0p first", "OUTB0p second", "RPL0p both"]),
+            (["plain"], True, False, {0: 100, 3: None, 5: None}, ["PRM0x", "RPL0a plain answer", "Records are missing", "PRM1x ask about step 1"]),
+            (["think", "queued"], False, True, {0: None, 5: None, 6: None, 7: None}, ["PRM0x", "THK0t", "RPL0t", "PRM1x", "CMD1q", "OUT1q"]),
+        ):
+            body, _, _ = self.built(kinds, pf, final, damage, "g" + kinds[0] + str(pf))
+            if kinds == ["think", "queued"]:
+                body, _, code = self.run_tool(next((self.dir / ("g" + kinds[0] + str(pf))).rglob("*.jsonl")), "--tools", "full", "--thinking")
+            self.assertTrue(ordered(body, words), body)
+
+    def test_two_whole_lines_written_as_one(self):
+        for kinds, pf, damage, glue, words in (
+            (["plain", "plain"], False, {3: None}, (4,), ["RPL0a plain answer", "PRM1x ask about step 1", "RPL1a plain answer"]),
+            (["plain"], True, {3: None}, (2,), ["RPL0a plain answer", "PRM1x ask about step 1", "RPL1z the end"]),
+            (["plain"], True, {6: 232}, (5,), ["PRM1x ask about step 1", "RPL1z the end"]),
+        ):
+            body, err, _ = self.built(kinds, pf, True, damage, f"w{len(kinds)}{pf}{glue[0]}", glue=glue)
+            self.assertTrue(ordered(body, words), body)
+            self.assertNotIn("hold nothing more", body)
+
+    def test_whole_copy_and_a_cut_record_as_the_only_line(self):
+        body, err, _ = self.built([], True, True, {0: None, 2: 84}, "one", glue=(1,))
+        self.assertTrue(ordered(body, ["PRM0x ask about step 0", "End of the part rebuilt", "could not be read"]), body)
+
+    def test_a_rejected_call_not_placed_in_an_earlier_prompts_gap(self):
+        body, _, _ = self.built(["toolintr", "toolintr", "reject"], False, True, {6: None, 14: None, 15: None, 16: None, 17: None}, "rej")
+        self.assertTrue(ordered(body, ["PRM1x ask about step 1", "TXT1k waiting", "PRM2x ask about step 2", "TXT2r deleting", "PRM3x"]), body)
+
+    def test_loss_before_copies_that_cannot_be_read_noted(self):
+        body, _, _ = self.built(["again", "again", "think"], True, True, {0: None, 1: 66, 2: None, 4: None, 5: 125}, "unread")
+        self.assertTrue(ordered(body, ["Records are missing", "go on please", "RPL1a plain answer"]), body)

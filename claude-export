@@ -1025,6 +1025,7 @@ def salvage_line(line: str) -> list[dict]:
 
 ROLE_RE = re.compile(r'"role":"(user|assistant)"')
 BLOB_START = '{"type":"api-request-blob"'
+UNREAD_COPY = [1 << 62]  # (the first line of the transcript being read holding a copy nothing of which can be read)
 
 
 def compact_copy(line: str) -> str:
@@ -1038,6 +1039,36 @@ def compact_copy(line: str) -> str:
         return json.dumps({"type": "api-request-blob", **obj}, ensure_ascii=False, separators=(",", ":"))
     return line
 RECORD_START = '{"parentUuid"'
+GLUE_DECODER = json.JSONDecoder()
+
+
+def split_glued(line: str) -> list[str]:
+    """A line holding a whole record or copy with another written right after
+    it (a lost newline): each of them. Inside a record's text quotes are
+    escaped, so these starts, raw, are where one ends and the next begins."""
+    parts: list[str] = []
+    while len(parts) < 64 and line.startswith("{") and (line.find(RECORD_START, 1) > 0 or line.find(BLOB_START, 1) > 0):
+        try:
+            _, end = GLUE_DECODER.raw_decode(line)
+        except (ValueError, RecursionError):
+            break
+        rest = line[end:].lstrip(" \t")
+        if not rest.startswith("{"):
+            break
+        parts.append(line[:end])
+        line = rest
+    parts.append(line)
+    return parts
+
+
+def glued_lines(fh):
+    """(line number, line, its place among the line's parts, the place of its
+    first record) for each record or copy, parts of one line apart."""
+    for number, line in enumerate(fh):
+        parts = split_glued(line) if line.find(RECORD_START, 1) > 0 or line.find(BLOB_START, 1) > 0 else [line]
+        first = next((k for k, x in enumerate(parts) if x.startswith(RECORD_START) or (not x.startswith(BLOB_START) and '"uuid"' in x)), 0)
+        for k, part in enumerate(parts):
+            yield number, part, k, first
 # Another record starting on the same line: not a nested value (after `[ , :`),
 # or of a type that only whole records have. (Quotes inside text are escaped.)
 NEXT_RECORD_RE = re.compile(
@@ -1384,7 +1415,7 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
     renamed: dict[str, str] = {}  # (a uuid written again elsewhere: the name its later copy goes by)
     written: dict[str, bytes] = {}  # (a digest of each record's line, by uuid: the same record written again adds nothing)
     with open_regular(path, "r", encoding="utf-8-sig", errors="replace") as fh:
-        for number, line in enumerate(fh):
+        for number, line, _, _ in glued_lines(fh):
             line = line.strip(" \t\r\n\ufeff") if "\ufeff" in line[:8] or "\ufeff" in line[-8:] else line  # (byte-order marks: no part of the record)
             if line.startswith(BLOB_START) and '"role":"assistant"' in line[:400] and line.count('"type":"tool_use"') > 1:
                 batches.append(re.findall(r'"type":"tool_use","id":"([\w-]{1,80})"', line))
@@ -2847,7 +2878,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
             # the prompt's copy, reaches to the message after it)
             next_gap_line = min((
                 next((x["_line"] for x in records[o : o + 40] if x.get("type") in ("user", "assistant", "corrupt") and x.get("_line", -1) >= 0), -1) for o in orphans if o > i
-            ), default=-1)
+            ), default=1 << 62)  # (no later gap: the loss at the end, if any, is that one's)
             typed_last = None
             if compacted and any(
                 o > i and not any(records[n].get("type") == "assistant" for n in range(i, o)) and any(_is_boundary(records[n]) or records[n].get("isCompactSummary") for n in range(i, o)) for o in orphans
@@ -2890,6 +2921,17 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                     and not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks)
                 ):
                     continue  # (a prompt is copied when sent, before the reply: this one came after it)
+                written = copy_lines.get(id(blocks), -1) if copy_lines else -1
+                if inside and orphan.get("type") == "assistant" and isinstance(orphan.get("_line"), int) and 0 <= orphan["_line"] < written:
+                    # (Claude's message, recorded before this copy was sent:
+                    # results sent then, and Claude's messages copied then that
+                    # are not its own, came after it)
+                    if role == "user" and written < next_gap_line and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
+                        continue
+                    calls = {b.get("id") for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"}
+                    answered = [n for n in range(i + 1, min(len(records), i + 400)) if main(records[n]) and calls & set(_tool_result_ids(records[n]))] if role == "assistant" and calls else []
+                    if answered and any(i < o <= answered[0] for o in orphans):
+                        continue  # (calls whose results the file holds past a later gap: that gap's)
                 if (
                     inside and role == "user" and own_copy is not None and k > own_copy
                     and any(plain_prompt(x) and x not in keys_of.get(id(orphan), ()) for x in _message_keys(role, blocks))
@@ -3213,7 +3255,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
         first = before is None and hi is not None and all(
             _block_key(role, b) is None or _block_key(role, b) in present or (role == "user" and b.get("type") == "text")
             for role, blocks in copies[:hi] for b in blocks if isinstance(b, dict)
-        )  # (the first message: the copies show nothing before it)
+        ) and not (isinstance(orphan.get("_line"), int) and UNREAD_COPY[0] < orphan["_line"])  # (the first message: the copies show nothing before it; one written before it, unreadable, was another's)
         if first and start_ok and (not copies or orphan.get("type") == "assistant" or orphan.get("subtype") == "turn_duration"):
             first = False  # (a conversation begins with a prompt: it is lost)
         maybe = orphan.pop("_maybe_gap", False)  # (no note unless something came back)
@@ -3352,6 +3394,9 @@ COPY_NOTE = "> ⚠️\U000f4e01 _The transcript is damaged here; this was rebuil
 LOST_CALL_NOTE = "> ⚠️\U000f4e01 _A record is missing from the transcript here; this was rebuilt from the copy of the conversation Claude Code sent to the model._"
 
 
+BEGAN_ELSEWHERE: dict[str, str] = {}  # (a file whose first record's parent another session's file holds: that one)
+
+
 def began_here(path: Path, records: list[dict]) -> bool:
     """Whether the conversation began in this file: it was not resumed,
     forked or continued from another, so nothing before its first record
@@ -3367,15 +3412,18 @@ def began_here(path: Path, records: list[dict]) -> bool:
         with open_regular(path, "rb") as fh:
             if re.search(rb'"type"\s*:\s*"derived-from"', fh.read(200_000)):
                 return False  # (only the start of the file: the record comes first)
-        needle = parent.encode("utf-8", "replace")
+        # (as a record's own uuid: not quoted inside another's text, where
+        # its quotes are escaped)
+        needle = re.compile(rb'(?<!\\)"uuid"\s*:\s*"' + re.escape(parent.encode("utf-8", "replace")) + rb'"')
         for other in path.parent.glob("*.jsonl"):
             if other != path and other.is_file():
                 with open_regular(other, "rb") as fh:
                     tail = b""
                     while chunk := fh.read(1 << 22):
-                        if needle in tail + chunk:
+                        if needle.search(tail + chunk):
+                            BEGAN_ELSEWHERE[str(path)] = other.stem
                             return False  # (its parent is in another session's file)
-                        tail = chunk[-len(needle) :]
+                        tail = chunk[-200:]
     except OSError:
         return False
     return True
@@ -3990,7 +4038,7 @@ def _copies_after_end(path: Path) -> bool:
             tail = fh.read().split(b"\n")
     except OSError:
         return False
-    for line in reversed(tail):
+    for line in reversed([p.encode() for x in tail for p in split_glued(x.decode("utf-8", errors="replace"))]):
         line = compact_copy(line.decode("utf-8", errors="replace")).encode()
         glued = line.find(BLOB_START.encode(), 1)
         if glued > 0 and _loads(line[glued:].decode("utf-8", errors="replace")) is not None:
@@ -4266,9 +4314,12 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
                 if isinstance((b.get("input") or {}).get("command"), str):
                     said_cmd[b["id"]] = b["input"]["command"]
     copy_lines: dict[int, int] = {}  # (where each copy is in the file)
+    UNREAD_COPY[0] = 1 << 62
     try:
         with open_regular(path, "r", encoding="utf-8-sig", errors="replace") as fh:
-            for number, line in enumerate(fh):
+            for number, line, part, first in glued_lines(fh):
+                if part != first:
+                    number = number + (part - first) / 100  # (on a line with a record: before or after it)
                 line = line.strip(" \t\r\n\ufeff") if "\ufeff" in line[:8] or "\ufeff" in line[-8:] else line  # (byte-order marks: no part of the record)
                 line = compact_copy(line)
                 if not line.startswith(BLOB_START):
@@ -4291,6 +4342,8 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
                 if blob is None:
                     blob = _salvage_copy(line)  # (cut off mid-write: the blocks written whole)
                 msg = blob.get("message") if isinstance(blob, dict) else None
+                if cut_copy and not (isinstance(msg, dict) and msg.get("content")):
+                    UNREAD_COPY[0] = min(UNREAD_COPY[0], number)  # (a copy, cut before anything of it can be read)
                 if not isinstance(msg, dict) or msg.get("role") not in ("user", "assistant", "system"):
                     continue
                 content = msg.get("content")
@@ -4954,7 +5007,11 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
                 nxt["_calls_cut"] = True
         if r.get("type") == "corrupt" and not as_str(r.get("text")).strip() and not r.get("_covered") and r.get("_gap_end") and i and out[i - 1].get("_from_gap"):
             role = out[i - 1].get("type")
-            if r.get("kind") in (None, "") or role in (r["kind"], {"result": "user", "call": "assistant", "thinking": "assistant"}.get(r["kind"])):
+            # (one that says nothing of what it was, after a prompt put back
+            # whose own record was lost: what followed that prompt, not it)
+            if (r.get("kind") in (None, "") and (role == "assistant" or r.get("parentUuid") in (None, "damaged"))) or (
+                r.get("kind") not in (None, "") and role in (r["kind"], {"result": "user", "call": "assistant", "thinking": "assistant"}.get(r["kind"]))
+            ):
                 r["_covered"] = True  # (the rebuilt part before it ends with it)
         # (a message cut before its text, right where the copies put back
         # one of the same role: that one)
@@ -5459,7 +5516,9 @@ def active_chain(records: list[dict], since_compact: bool) -> list[dict]:
             # message, continuing the conversation)
             or (
                 r.get("type") == "corrupt" and not r.get("kind") and not r.get("isSidechain") and r.get("parentUuid") not in (None, "damaged")
-                and any(x.get("uuid") == r.get("parentUuid") and not x.get("isSidechain") and x.get("type") in ("user", "assistant", "attachment", "system") for x in records[-200:])
+                and any(x.get("uuid") == r.get("parentUuid") and not x.get("isSidechain") and (
+                    x.get("type") in ("user", "assistant", "attachment", "system") or (x.get("type") == "corrupt" and x.get("_from_gap"))
+                ) for x in records[-200:])  # (or a message put back from the copies)
             )
             # (or inside the link to what it continues)
             or (r.get("type") == "corrupt" and not r.get("kind") and cut_in_link(r, records))
@@ -5513,6 +5572,16 @@ def active_chain(records: list[dict], since_compact: bool) -> list[dict]:
             r.get("type") == "system" and isinstance(r.get("uuid"), str) and any(r.get(k) for k in ("_gap", "_gap_quiet", "_gap_told", "_gap_end"))
         )]
 
+    # (a message whose record was written before its parent's, the last
+    # one: the conversation went on to it)
+    children: dict[str, list[dict]] = {}
+    for r in records:
+        if _is_main_message(r) and isinstance(r.get("parentUuid"), str):
+            children.setdefault(r["parentUuid"], []).append(r)
+    down: set[str] = set()
+    while isinstance(leaf.get("uuid"), str) and leaf["uuid"] not in down and children.get(leaf["uuid"]):
+        down.add(leaf["uuid"])
+        leaf = max(children[leaf["uuid"]], key=lambda r: r["_idx"])
     chain: list[dict] = []
     seen: set[str] = set()
     uncrossed: set[str] = set()
@@ -5663,7 +5732,14 @@ def _with_siblings(chain: list[dict], records: list[dict], lo: int, hi: int) -> 
                 if mid:
                     msg_ids.add(mid)
                 changed = True
-    merged = sorted(chain + extras, key=lambda r: r["_idx"])
+    # (in file order; a record written before its parent's goes after it)
+    place: dict[str, float] = {}
+    for _ in range(3):
+        for r in sorted(chain + extras, key=lambda r: r["_idx"]):
+            above = place.get(r.get("parentUuid")) if isinstance(r.get("parentUuid"), str) else None
+            if isinstance(r.get("uuid"), str):
+                place[r["uuid"]] = max(r["_idx"], above + 0.001) if above is not None else r["_idx"]
+    merged = sorted(chain + extras, key=lambda r: (place.get(r.get("uuid"), r["_idx"]) if isinstance(r.get("uuid"), str) else r["_idx"], r["_idx"]))
     # A resumed or forked session can repeat records under new uuids.
     out, keys = [], set()
     for r in merged:
@@ -5719,10 +5795,44 @@ def truncate(text: str, limit: int) -> str:
     return text[:at] + f"\n… [{len(text) - at} more characters truncated]"
 
 
+QUIET_KEYS = {"type", "id", "tool_use_id", "media_type", "file_id", "signature", "cache_control"}
+
+
+def readable(obj, depth: int = 0) -> str:
+    """What can be read in content of a shape this tool doesn't know: its
+    text, each value with its name, binary data only noted."""
+    if depth > 12:
+        return ""
+    if isinstance(obj, str):
+        return obj
+    if isinstance(obj, list):
+        return "\n".join(x for x in (readable(v, depth + 1) for v in obj) if x.strip())
+    if not isinstance(obj, dict):
+        return ""
+    binary = obj.get("type") == "base64" and not as_str(obj.get("media_type")).startswith("text/")
+    lines = []
+    for k, v in obj.items():
+        if k in QUIET_KEYS:
+            continue
+        if k == "data" and binary:
+            lines.append(f"[{one_line(as_str(obj.get('media_type')) or 'binary', 60)} data, not shown]")
+        elif isinstance(v, str) and v.strip():
+            lines.append(v if k in ("text", "content", "data", "stdout") or "\n" in v or len(v) > 200 else f"{k}: {v}")
+        elif isinstance(v, (int, float)) and not isinstance(v, bool):
+            lines.append(f"{k}: {v}")
+        elif isinstance(v, (dict, list)):
+            inner = readable(v, depth + 1)
+            if inner.strip():
+                lines.append(inner)
+    return "\n".join(lines)
+
+
 def tool_result_text(block: dict) -> str:
     content = block.get("content")
     if isinstance(content, str):
         return content
+    if isinstance(content, dict):
+        return readable(content)  # (a server tool's result, such as code it ran or a page it fetched)
     if isinstance(content, list):
         parts = []
         for c in content:
@@ -5746,7 +5856,9 @@ def tool_result_text(block: dict) -> str:
                 elif isinstance(inner, list):
                     parts.extend(as_str(x.get("text")) for x in inner if isinstance(x, dict) and x.get("type") == "text")
             elif c.get("type") and c.get("type") not in ("text", "image"):
-                parts.append(f"[{one_line(as_str(c.get('type')), 40)}]")  # (a kind of content this tool doesn't know: noted, not dropped)
+                parts.append(f"[{one_line(as_str(c.get('type')), 40)}]")  # (a kind of content this tool doesn't know: noted, and what can be read of it shown)
+                if readable(c).strip():
+                    parts.append(readable(c))
         return "\n".join(parts)
     return ""
 
@@ -6708,6 +6820,7 @@ def build_turns(chain: list[dict], opts, subagent: bool = False) -> list[Turn]:
                     # (a search result, or a kind of block this tool doesn't
                     # know: shown or noted, not dropped)
                     shown = tool_result_text({"content": [b]})
+                    shown = shown.removeprefix(f"[{one_line(bt, 40)}]\n")
                     add("user", f"_[{one_line(bt, 40)}]_" + ("\n\n" + fence(shown) if shown.strip() and shown.strip() != f"[{one_line(bt, 40)}]" else ""), ts)
                 elif bt == "tool_result":
                     result = rec.get("toolUseResult")
@@ -6988,6 +7101,7 @@ def build_turns(chain: list[dict], opts, subagent: bool = False) -> list[Turn]:
                 ]
                 if found:
                     shown = "\n".join(found)  # (search results: what each is, and where)
+                shown = shown.removeprefix(f"[{one_line(bt, 40)}]\n")
                 label = one_line(bt, 40) + (f": {one_line(as_str(b.get('name')), 60)}" if as_str(b.get("name")).strip() else "")
                 tool_like = bt.endswith(("tool_use", "tool_result"))  # (a tool the model ran itself: shown as --tools says)
                 if tool_like and opts.tools == "none":
@@ -7318,6 +7432,8 @@ def render_markdown(info: SessionInfo, turns: list[Turn], opts, subagent: bool =
                 else f" It continues an earlier session, {links['earlier_session']}, which is not included."
             )
             if links.get("earlier_session")
+            else f" Its first message follows one recorded in another session's file, {BEGAN_ELSEWHERE[str(info.path)]}: what came before it is there (it was resumed or forked from that one), not in this export."
+            if str(info.path) in BEGAN_ELSEWHERE
             else ""
         )
         + (
@@ -8142,7 +8258,7 @@ SECRET_SYMBOL_RE = re.compile(
 # A line of an env file or a shell export: NAME=value to the end of the line
 ENV_LINE_RE = re.compile(r"(?m)^([ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]{0,63})=)((?:[^\s\"'`\\]|\\[$!@#&*`%^ ](?=\S)){8,65536})(?=[ \t]*$|[ \t]+#[^\n]*$)")  # (not past an escaped `\n` in JSON text)
 SECRET_ASSIGN_RE = re.compile(
-    _SECRET_NAME + r"([\"']?[ \t]*(?:=>|(?:[:?]|\|\||\?\?)=|[:=](?!:))[ \t]*(?:&[A-Za-z_][\w-]{0,63}[ \t]+(?=[^\s#&*]))?(?:[(\[](?=[^\s()\[\]]{4,200}[)\]]))?)"  # (after a YAML anchor: `password: &pw X`)
+    _SECRET_NAME + r"([\"']?[ \t]*(?:=>|(?:[:?]|\|\||\?\?)=|[:=](?!:))[ \t]*(?:&[A-Za-z_][\w-]{0,63}[ \t]+(?=[^\s#&*]))?(?:!{1,2}[A-Za-z][\w-]{0,30}[ \t]+(?=[^\s#&*!]))?(?:[(\[](?=[^\s()\[\]]{4,200}[)\]]))?)"  # (after a YAML anchor or tag: `password: &pw X`, `password: !!str X`)
     # (not the name of another: `INFO: db_password: X`)
     r"(?![\w.-]{0,60}(?i:pass|pwd|secret|token|key|cred)[\w.-]{0,30}[\"']?(?::[ \t]+[^\s]|[ \t]{0,3}(?::=|=(?![=>]))[ \t]*[^\s]))"
     r"((?:[^\s\"'`,;\[\]()=&|<>\\]|\\[$!@#&*`%^ ](?=\S)){4,65536}={0,2})(?=[\s\"'`,;\])&|\\]|</[A-Za-z]|<[a-z]{1,8}[ \t]*/?>|$)"
@@ -11934,7 +12050,10 @@ def output_target(args, info: SessionInfo, source: Path, profiles: dict[str, Pat
     except OSError:
         here = None
     if here is not None and (f := transcript_file_like(here, source)) is not None:
-        sys.exit(f"Refusing to overwrite the transcript being exported: {out} is the same file as {f}" if f.suffix == ".jsonl" else f"Refusing to overwrite a file of the session being exported: {out} is the same file as {f}")
+        same = "" if os.path.abspath(out) == os.path.abspath(f) else f" (the same file as {f})"
+        if f.resolve() == source.resolve():
+            sys.exit(f"Refusing to overwrite the transcript being exported: {out}{same}")
+        sys.exit(f"Refusing to overwrite {'a transcript' if f.suffix == '.jsonl' else 'a file'} of the session being exported: {out}{same}")
     if in_projects(resolved, source, profiles):
         sys.exit(f"Refusing to write inside a Claude profile's projects folder: {out}")
     if resolved.suffix.lower() == ".jsonl" and resolved.is_file():
