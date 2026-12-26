@@ -207,7 +207,7 @@ class Round100Secrets(unittest.TestCase):
                       ("password for the db: purple monkey dishwasher lamp", ("purple monkey",)),
                       ("my passphrase is purple monkey dishwasher lamp", ("purple monkey",)),
                       ("recovery codes: ABCDE\u201312345 FGHIJ\u201367890", ("ABCDE", "67890")),
-                      ("recovery codes: ABCDE\u2014FGHIJ", ("ABCDE",)),
+                      ("recovery codes: ABCDE\u2014FGHIJ KLMNO\u2014PQRST", ("ABCDE", "PQRST")),
                       ("postgres://svc@team@corp:Pw9xQ7mZk2@db/x", ("Pw9xQ7mZk2",)),
                       ("SecretBytes(b'Kq8zN2pW7vLm')", ("Kq8zN2pW7vLm",))):
             out = masked(t)
@@ -257,3 +257,39 @@ class Kept(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Round110Secrets(unittest.TestCase):
+    def check(self, masked, kept):
+        for text in masked:
+            out = ce.Redactor(True).text(text)
+            self.assertIn("[REDACTED", out, text)
+        for text in kept:
+            self.assertEqual(ce.Redactor(True).text(text), text)
+
+    def test_cut_values(self):
+        self.check(
+            ["Wi-Fi password: correct horse batt…", "recovery codes: ABCDE-FGHIJ…", "recovery codes: ABCDE-123…",
+             "Recovery codes:\nABCDE-12345\nFGHIJ-67…", '"password":"Zq8m\\"Nv2Lk7…'],
+            ["The password is very…", "I changed the password to something…", "password: hmm…", "API key: wait…",
+             "The secret is that…", "the password is password…", "PASSWORD=${DB_PASS…", "SecretBytes(b'test…",
+             "token=…", "https://user:…", "curl -u admin:…", "sk-…"],
+        )
+
+    def test_cut_word_a_masked_value_starts_with(self):
+        r = ce.Redactor(True)
+        r.text("DB_PASSWORD=Development2024!x")
+        self.assertEqual(r.text("We changed the Development…"), "We changed the Development…")
+        self.assertIn("[REDACTED", r.text("DB_PASSWORD=Developmen…") + r.text("now Development2024!…"))
+
+    def test_lone_hyphenated_word_after_a_codes_label(self):
+        self.check(
+            ["Recovery codes: ABCDE-12345 FGHIJ-67890", "recovery codes: ABCDE-FGHIJ KLMNO-PQRST"],
+            ["recovery codes: README-UPDATE", "the backup codes: HELLO-WORLD", "backup code for PROJ: SETUP-FIRST", "recovery code: ISSUE-12345"],
+        )
+
+    def test_passphrases_after_a_passphrase_label(self):
+        self.check(
+            ["my passphrase is purple monkey dishwasher", "my passphrase is CorrectHorseBatteryStaple", "password: correct horse battery staple"],
+            ["the passphrase is still being changed", "My passphrase is too long", "passphrase is stored elsewhere now", "password: purple monkey dishwasher"],
+        )

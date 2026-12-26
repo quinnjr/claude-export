@@ -2175,3 +2175,115 @@ class Round109(Base):
     def test_reply_after_a_rewind_whose_abandoned_prompt_is_lost(self):
         body = self.damaged_body(["plain", "multi", "rewind", "plain"], True, {3: None, 10: None}, "f9")
         self.assert_in_order(body, ["PRM0x", "RPL0a", "PRM3x", "RPL3a", "PRM4x"])
+
+
+class Round110(Base):
+    """Round 110's findings."""
+
+    body_of = Round105.body_of
+    plain_body = Round109.plain_body
+
+    def family(self):
+        s, _ = layouts.build(["plain"], True)
+        path = s.write(self.dir / "fam")
+        sub = path.with_suffix("") / "subagents" / "agent-a1.jsonl"
+        sub.parent.mkdir(parents=True)
+        sub.write_text("".join(x.replace('"isSidechain":false', '"isSidechain":true') + "\n" for x in s.jsonl()))
+        link = self.dir / "link.jsonl"
+        link.symlink_to(path)
+        return path, sub, link
+
+    def export_into(self, target, stdout=None, stderr=None, *args):
+        env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(self.home)}
+        os.makedirs(self.home, exist_ok=True)
+        with open(stdout or os.devnull, "ab") as out, open(stderr or os.devnull, "ab") as err:
+            return subprocess.run([sys.executable, "-B", str(session.TOOL), str(target), *args], stdout=out, stderr=err, stdin=subprocess.DEVNULL, env=env, timeout=300).returncode
+
+    def test_standard_output_onto_any_file_of_the_session(self):
+        path, sub, link = self.family()
+        before = {p: p.read_bytes() for p in (path, sub)}
+        self.assertNotEqual(self.export_into(link, sub, None, "-o", "-"), 0)  # (a link to the transcript)
+        self.assertNotEqual(self.export_into(sub, path, None, "-o", "-"), 0)  # (a subagent's parent)
+        other = self.dir / "other.jsonl"
+        other.write_text("")
+        self.assertNotEqual(self.export_into(path, other, None, "-o", "-"), 0)  # (any .jsonl)
+        self.assertEqual(other.read_text(), "")
+        self.assertNotEqual(self.export_into(path, None, sub, "-o", "/dev/stderr"), 0)  # (errors onto it)
+        for p, b in before.items():
+            self.assertEqual(p.read_bytes(), b, p)
+
+    def test_subagents_found_through_a_link(self):
+        path, sub, link = self.family()
+        out, err, code = self.run_tool(link, "--subagents")
+        self.assertEqual(code, 0, err)
+        mine, _, _ = self.run_tool(path, "--subagents")
+        self.assertEqual(out.count("RPL0a"), mine.count("RPL0a"))
+        self.assertGreater(mine.count("RPL0a"), 1)
+
+    def cut_result(self, content, keep, drop_record=True, cut_record=False):
+        s, _ = layouts.build(["tool", "plain"], True)
+        lines = s.jsonl()
+        for i in (4, 6):
+            d = json.loads(lines[i])
+            blocks = d["message"]["content"] if i == 4 else d["message"]["content"]
+            blocks[0] = content(blocks[0])
+            lines[i] = json.dumps(d, separators=(",", ":"))
+        cut = lambda x: x[: x.index(keep) + len(keep)]
+        out = [cut(x) if i == 6 or (cut_record and i == 4) else x for i, x in enumerate(lines) if not (drop_record and i == 4)]
+        return self.body_of(s, "cut-result", out)
+
+    def test_cut_result_copy_of_several_blocks(self):
+        two = lambda b: {**b, "content": [{"type": "text", "text": "OUT0c FIRSTBLOCK complete"}, {"type": "text", "text": "SECONDBLOCK lots of data ZZTAIL"}]}
+        for record in ("lost", "cut"):
+            body = self.cut_result(two, "ZZTA", record == "lost", record == "cut")
+            self.assertTrue(ordered(body, ["CMD0c", "OUT0c FIRSTBLOCK complete\n", "SECONDBLOCK lots of data ZZTA…"]), (record, body))
+            self.assertEqual(body.count("SECONDBLOCK"), 1, (record, body))
+
+    def test_cut_result_copy_with_keys_in_another_order(self):
+        forms = {
+            "id-first": lambda b: {"tool_use_id": b["tool_use_id"], "type": "tool_result", "content": "OUT0c result ZZTAIL"},
+            "error-first": lambda b: {"type": "tool_result", "tool_use_id": b["tool_use_id"], "is_error": True, "content": "OUT0c result ZZTAIL"},
+            "text-key-first": lambda b: {**b, "content": [{"text": "OUT0c result ZZTAIL", "type": "text"}]},
+            "image-first": lambda b: {**b, "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}, {"type": "text", "text": "OUT0c result ZZTAIL"}]},
+        }
+        for name, form in forms.items():
+            body = self.cut_result(form, "ZZTA")
+            self.assertIn("OUT0c result ZZTA…", body, (name, body))
+
+
+
+    damaged_body = Round109.damaged_body
+
+    def assert_rebuilt(self, kinds, pf, damage, name, gone=()):
+        """Every text the layout expects in its place, but those no line holds."""
+        _, want = layouts.build(kinds, pf)
+        body = self.damaged_body(kinds, pf, damage, name)
+        self.assertTrue(ordered(body, [w for w in want if w not in gone]), (name, body))
+
+    def test_reply_not_moved_before_a_result_copied_with_the_next_prompt(self):
+        for kinds in (["toolintr", "plain"], ["toolintr", "again", "plain"]):
+            self.assert_rebuilt(kinds, True, {4: None, 9: None, 10: None}, "a1")
+
+    def test_cut_reply_before_a_compaction_not_taken_as_a_later_ones(self):
+        self.assert_rebuilt(["plain", "compact", "plain", "plain"], True, {2: 111, 8: 14, 10: None}, "a2", gone=("RPL0a plain answer",))
+
+    def test_file_of_prompt_copies_only(self):
+        self.assert_rebuilt([], True, {0: None, 2: None}, "a3", gone=("RPL0z the end",))
+
+    def test_cut_text_record_of_a_call_filled_from_the_calls_copy(self):
+        self.assert_rebuilt(["multi", "rewind", "rewind", "reject"], False, {0: 56, 5: 67, 6: 96, 7: 46}, "a4")
+
+    def test_first_prompt_lost_its_reply_cut_then_a_compaction(self):
+        self.assert_rebuilt(["plain", "compact", "plain"], False, {0: None, 2: 32}, "a5", gone=("RPL0a plain answer",))
+
+    def test_interrupted_thinking_reply_and_a_prompt_copy_cut_in_its_prompt(self):
+        self.assert_rebuilt(["thintr", "image", "image", "intr"], True, {3: 46, 6: 213}, "a6")
+
+    def test_result_cut_inside_its_call_id_kept_in_place(self):
+        self.assert_rebuilt(["queued", "intr"], False, {3: 148, 13: None, 16: None}, "a7", gone=("RPL2z the end",))
+
+    def test_cut_result_and_a_queued_prompt_cut_in_its_prompt(self):
+        self.assert_rebuilt(["queued"], True, {3: 151, 4: 126}, "a8")
+
+    def test_first_turn_lost_before_a_compaction_and_the_prompt_after_it_cut(self):
+        self.assert_rebuilt(["plain", "compact"], False, {0: None, 2: None, 6: 125}, "a9", gone=("RPL0a plain answer",))
