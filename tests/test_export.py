@@ -2482,3 +2482,152 @@ class Round111(Base):
                 out, err, code = self.run_tool(s.write(self.dir / "ko", lines), "--tools", "full")
                 self.assertEqual(code, 0, err)
                 self.assertIn("w149 w150…", out, (order, listy))
+
+
+class Round112(Base):
+    """Round 112's findings."""
+
+    def tool(self, *args, timeout=30):
+        env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(self.home)}
+        os.makedirs(self.home, exist_ok=True)
+        r = subprocess.run([sys.executable, "-B", str(session.TOOL), *map(str, args)], capture_output=True, text=True, env=env, timeout=timeout)
+        return r.stdout, r.stderr, r.returncode
+
+    def test_blocks_of_kinds_unknown_to_the_tool_not_dropped(self):
+        s = Session()
+        s.prompt("PRM1 weather in paris")
+        s.assistant(
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "QUERY_paris_weather"}},
+            {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [{"type": "web_search_result", "title": "TITLE_paris_forecast", "url": "https://weather.example/paris"}]},
+            {"type": "text", "text": "RPL1 light rain", "citations": [{"type": "web_search_result_location", "title": "TITLE_cited", "url": "https://weather.example/c", "cited_text": "CITED_light_rain"}]},
+            {"type": "future_block_kind", "data": "x"},
+        )
+        path = s.write(self.dir / "srv")
+        out, err, code = self.run_tool(path, "--tools", "full")
+        self.assertEqual(code, 0, err)
+        for t in ("QUERY_paris_weather", "TITLE_paris_forecast", "RPL1 light rain", "CITED_light_rain", "future_block_kind"):
+            self.assertIn(t, out)
+        out, err, code = self.run_tool(path, "--tools", "none")
+        self.assertNotIn("QUERY_paris_weather", out)
+        self.assertIn("future_block_kind", out)  # (no tool: shown whatever --tools says)
+
+    def test_links_of_the_wrong_type(self):
+        for bad in (["x"], {"a": 1}, 3):
+            s = Session()
+            s.prompt("PRM1 hello")
+            s.reply("RPL1 hi")
+            lines = [json.loads(x) for x in s.jsonl()]
+            lines[0]["parentUuid"] = bad
+            lines[1]["logicalParentUuid"] = bad
+            out, err, code = self.run_tool(s.write(self.dir / "bad", [json.dumps(x) for x in lines]))
+            self.assertEqual(code, 0, err)
+            self.assertIn("RPL1 hi", out)
+
+    def test_pipes_named_as_transcripts_skipped(self):
+        s = Session()
+        s.prompt("PRM1 hello")
+        s.reply("RPL1 hi")
+        path = s.write(self.dir / "root")
+        os.mkfifo(path.parent / "pipe.jsonl")
+        (path.with_suffix("") / "subagents").mkdir(parents=True)
+        os.mkfifo(path.with_suffix("") / "subagents" / "agent-x.jsonl")
+        os.mkfifo(path.with_suffix("") / "subagents" / "agent-x.meta.json")
+        root = self.dir / "root"
+        out, err, code = self.tool("list", "--root", root)
+        self.assertEqual(code, 0, err)
+        self.assertIn("PRM1 hello", out)
+        for args in (("latest", "--root", root, "-o", "-"), (path, "--root", root, "-o", "-"), (path, "--root", root, "--subagents", "-o", "-")):
+            out, err, code = self.tool(*args)
+            self.assertEqual(code, 0, err)
+            self.assertIn("RPL1 hi", out)
+        out, err, code = self.tool("pipe", "--root", root, "-o", "-")
+        self.assertNotEqual(code, 0)
+
+    def test_latest_passes_over_an_empty_file(self):
+        s = Session()
+        s.prompt("PRM1 hello")
+        s.reply("RPL1 hi")
+        path = s.write(self.dir / "root")
+        empty = path.parent / "22222222-2222-4222-8222-222222222222.jsonl"
+        empty.write_text("")
+        os.utime(empty, (path.stat().st_mtime + 60, path.stat().st_mtime + 60))
+        out, err, code = self.tool("latest", "--root", self.dir / "root", "-o", "-")
+        self.assertEqual(code, 0, err)
+        self.assertIn("RPL1 hi", out)
+
+    def test_the_tools_own_marks_in_a_transcript_are_no_masks(self):
+        s = Session()
+        s.prompt("look at A\U000f4d53B and [REDACTED\U000f4d53\U000f4b21] and \U000f4e01 here")
+        s.reply("RPL1 hi")
+        out, err, code = self.run_tool(s.write(self.dir / "marks"))
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("masked", err)
+        self.assertIn("RPL1 hi", out)
+
+    def built(self, kinds, pf, final_reply, damage, name, glue=()):
+        """kinds' layout damaged (None loses a line, a number cuts it there;
+        a line in glue is written onto the next), exported alone in its folder."""
+        s, want = layouts.build(kinds, pf, final_reply=final_reply)
+        kept = []
+        for i, x in enumerate(s.jsonl()):
+            d = damage.get(i, "keep")
+            if d is not None:
+                kept.append((i, x if d == "keep" else x[:d]))
+        lines = []
+        for n, (i, x) in enumerate(kept):
+            if i in glue:
+                kept[n + 1] = (kept[n + 1][0], x + kept[n + 1][1])
+            else:
+                lines.append(x)
+        out, err, code = self.run_tool(s.write(self.dir / name, lines), "--tools", "full")
+        self.assertEqual(code, 0, err)
+        return out[out.find("## Turn 1 "):], err, want
+
+    def test_result_lost_with_the_end_lost_too(self):
+        for kinds, damage, words in (
+            (["tool", "intr"], {4: None, 13: None}, ["TXT0c running", "lost; its copy", "OUT0c result", "RPL0c done", "PRM1x", "[Request interrupted", "PRM2x"]),
+            (["par", "intr"], {5: None, 15: None}, ["TXT0p reading", "lost; its copy", "OUTA0p first", "OUTB0p second", "RPL0p both", "PRM1x", "PRM2x"]),
+        ):
+            body, err, _ = self.built(kinds, True, False, damage, "c1" + kinds[0])
+            self.assertTrue(ordered(body, words), body)
+            self.assertIn("in 2 place(s)", err)
+
+    def test_record_written_onto_a_cut_copy(self):
+        s = Session()
+        s.prompt("PRM1x ask")
+        copy = len(s.lines) - 1
+        s.reply("RPL1z the end")
+        lines = s.jsonl()
+        rec = lines[copy + 1]
+        lines[copy] = lines[copy][:100] + rec[: rec.index('"uuid"') - 2]
+        del lines[copy + 1]
+        out, err, code = self.run_tool(s.write(self.dir / "glued", lines))
+        self.assertEqual(code, 0, err)
+        self.assertIn("RPL1z the end", out)
+
+    def test_cut_first_prompt_after_losses_at_the_start(self):
+        body, _, _ = self.built(["plain"], True, True, {0: None, 1: None, 2: None, 3: 200}, "c3")
+        self.assertTrue(ordered(body, ["Records are missing", "RPL0a plain answer", "PRM1x ask about step 1", "RPL1z the end"]), body)
+
+    def test_cut_copy_of_a_rejected_call_and_the_last_prompt_lost(self):
+        body, _, _ = self.built(["reject"], True, False, {6: None, 8: 186}, "c4")
+        self.assertTrue(ordered(body, ["TXT0r", "[Request interrupted", "Records are missing", "PRM1x ask about step 1"]), body)
+
+    def test_prompt_typed_after_a_reply_whose_copy_was_lost(self):
+        body, _, _ = self.built(["queued", "again"], True, True, {3: 28, 6: 306, 8: None, 10: None}, "c5", glue=(3,))
+        self.assertTrue(ordered(body, ["QUEUED0q extra", "RPL0q done", "go on please", "RPL1a plain answer", "PRM2x"]), body)
+        body, _, _ = self.built(["multi", "again"], False, True, {0: None, 3: None, 6: None, 7: None, 10: None, 11: None}, "c5b")
+        self.assertTrue(ordered(body, ["PRM0x", "RPLA0m first part", "RPLB0m second part", "go on please", "RPL1a plain answer", "PRM2x"]), body)
+
+    def test_cut_record_whose_whole_uuid_was_read_is_no_parent_of_another(self):
+        body, _, _ = self.built(["intr", "plain"], True, True, {3: 224, 4: None, 5: None}, "c6")
+        at, end = body.find("[Request interrupted"), body.find("RPL1a plain answer")
+        self.assertIn("Records are missing", body[at:end])
+
+    def test_first_copies_cut_and_lost_the_first_prompts_record_cut(self):
+        body, _, _ = self.built(["image", "reject", "toolintr"], True, True, {0: None, 1: 126, 2: None, 3: 113}, "c7")
+        self.assertTrue(ordered(body, ["RPL0a plain answer", "PRM1x ask about step 1", "TXT1r deleting"]), body)
+
+    def test_copy_written_onto_a_copy_cut_before_anything_could_be_read(self):
+        body, _, _ = self.built(["toolintr", "image"], False, False, {10: None, 11: 28}, "c8", glue=(11,))
+        self.assertTrue(ordered(body, ["PRM1x ask about step 1", "RPL1a plain answer", "PRM2x ask about step 2"]), body)
