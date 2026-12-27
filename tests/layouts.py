@@ -5,7 +5,7 @@ from session import Session
 
 INTR = {"type": "text", "text": "[Request interrupted by user]"}
 INTR_TOOL = "[Request interrupted by user for tool use]"
-KINDS = ["plain", "tool", "par", "intr", "thintr", "toolintr", "queued", "compact", "rewind", "again", "multi", "image", "think", "reject", "twocall"]
+KINDS = ["plain", "tool", "par", "intr", "thintr", "toolintr", "queued", "compact", "rewind", "again", "multi", "image", "think", "reject", "twocall", "againqueued", "doc", "againtool", "againpar"]
 
 
 def T(t):
@@ -37,9 +37,13 @@ def build(kinds, pf, final_reply=True):
             prev, before = None, []
             branch_points = []
             continue
-        p = "go on please" if k == "again" else f"PRM{n}x ask about step {n}"
+        p = "go on please" if k in ("again", "againtool", "againpar") else f"PRM{n}x ask about step {n}"
         pc = p
-        if k == "image":
+        if k == "doc":
+            content = [T(p), {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"}, "title": f"DOC{n}d.pdf"}]
+            s._rec("user", {"role": "user", "content": content}, promptId="p")
+            copyc = [*before, *content]
+        elif k == "image":
             content = [T(p), {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}]
             s._rec("user", {"role": "user", "content": content}, promptId="p")
             copyc = [*before, *content]
@@ -52,13 +56,15 @@ def build(kinds, pf, final_reply=True):
         if prev is not None and pf:
             s.copy("assistant", prev)
         want.append(p)
+        if k == "doc":
+            want.append(f"DOC{n}d.pdf")
         before = []
         if k == "final":
             if final_reply:
                 s.reply(f"RPL{n}z the end")
                 want.append(f"RPL{n}z the end")
             break
-        if k in ("plain", "again", "image"):
+        if k in ("plain", "again", "image", "doc"):
             prev = s.reply(f"RPL{n}a plain answer")
             want.append(f"RPL{n}a plain answer")
         elif k == "multi":
@@ -70,7 +76,7 @@ def build(kinds, pf, final_reply=True):
         elif k == "think":
             prev = s.assistant({"type": "thinking", "thinking": f"THK{n}t pondering", "signature": "sig"}, T(f"RPL{n}t thought answer"))
             want += [f"THK{n}t pondering", f"RPL{n}t thought answer"]
-        elif k == "tool":
+        elif k in ("tool", "againtool"):
             c = s.call(f"toolu_{n}", "Bash", {"command": f"echo CMD{n}c"}, f"TXT{n}c running")
             r = s.result(f"toolu_{n}", f"OUT{n}c result")
             s.copy("assistant", c)
@@ -88,7 +94,7 @@ def build(kinds, pf, final_reply=True):
             s.copy("user", [r2])
             prev = s.reply(f"RPL{n}w done")
             want += [f"CMDA{n}w", f"OUTA{n}w result", f"TXT{n}w again", f"CMDB{n}w", f"OUTB{n}w result", f"RPL{n}w done"]
-        elif k == "par":
+        elif k in ("par", "againpar"):
             b = [T(f"TXT{n}p reading"), {"type": "tool_use", "id": f"toolu_{n}a", "name": "Read", "input": {"file_path": f"/f/A{n}p"}},
                  {"type": "tool_use", "id": f"toolu_{n}b", "name": "Read", "input": {"file_path": f"/f/B{n}p"}}]
             s.assistant(*b)
@@ -121,16 +127,17 @@ def build(kinds, pf, final_reply=True):
             prev = c
             before = [r, INTR]
             want += [f"TXT{n}r deleting", f"CMD{n}r"]
-        elif k == "queued":
+        elif k in ("queued", "againqueued"):
+            qt = "go on please" if k == "againqueued" else f"QUEUED{n}q extra"
             c = s.call(f"toolu_{n}", "Bash", {"command": f"echo CMD{n}q"})
             res = s.result(f"toolu_{n}", f"OUT{n}q result")
             r = s._rec("attachment", None)
-            att = {"type": "queued_command", "prompt": f"QUEUED{n}q extra", "origin": {"kind": "human"}}
+            att = {"type": "queued_command", "prompt": qt, "origin": {"kind": "human"}}
             s.lines[-1] = {("attachment" if kk == "message" else kk): (att if kk == "message" else v) for kk, v in r.items()}
             s.copy("assistant", c)
-            s.copy("user", [res, T(f"<system-reminder>\nThe user sent a new message while you were working:\nQUEUED{n}q extra\n\nThis is how Claude Code surfaces a message sent mid-turn.\n</system-reminder>")])
+            s.copy("user", [res, T(f"<system-reminder>\nThe user sent a new message while you were working:\n{qt}\n\nThis is how Claude Code surfaces a message sent mid-turn.\n</system-reminder>")])
             prev = s.reply(f"RPL{n}q done")
-            want += [f"CMD{n}q", f"OUT{n}q result", f"QUEUED{n}q extra", f"RPL{n}q done"]
+            want += [f"CMD{n}q", f"OUT{n}q result", qt, f"RPL{n}q done"]
         if not before:
             branch_points.append((s.last, len(want)))  # (where a later rewind returns to)
     return s, want

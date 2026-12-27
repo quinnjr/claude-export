@@ -952,9 +952,25 @@ NOTIFICATION_BANNER_RE = re.compile(
 )
 
 
+EDGE_REMINDER_RE = re.compile(r"\A\s*<system-reminder>.*?</system-reminder>\s*", re.S)
+TAIL_REMINDER_RE = re.compile(r"\s*<system-reminder>(?:(?!</?system-reminder>).)*</system-reminder>\s*\Z", re.S)
+
+
+def strip_edge_reminders(text: str) -> str:
+    """Claude Code's reminders, put before or after a message: not one in the
+    middle of what the human wrote (pasted, or asked about)."""
+    for _ in range(200):
+        cut = EDGE_REMINDER_RE.sub("", text, count=1)
+        cut = TAIL_REMINDER_RE.sub("", cut, count=1) if cut.rstrip().endswith("</system-reminder>") else cut
+        if cut == text:
+            return text
+        text = cut
+    return text
+
+
 def clean_user_text(text: str, keep_reminders: bool) -> str:
     if not keep_reminders:
-        text = SYSTEM_REMINDER_RE.sub("", text)
+        text = strip_edge_reminders(text)
     text = FORK_BOILERPLATE_RE.sub("", text)
     head = text.lstrip()
     name = COMMAND_NAME_RE.search(text) if head.startswith(("<command-name>", "<command-message>")) else None
@@ -1057,6 +1073,14 @@ def split_glued(line: str) -> list[str]:
             break
         parts.append(line[:end])
         line = rest
+    # (a record or copy cut off mid-write, another written after it: each,
+    # the cut one as far as it goes; a whole line is never split here)
+    while len(parts) < 64 and _loads(line.rstrip("\r\n")) is None:
+        ends = [x for x in (line.find(RECORD_START, 1), line.find(BLOB_START, 1)) if x > 0]
+        if not ends:
+            break
+        parts.append(line[: min(ends)])
+        line = line[min(ends) :]
     parts.append(line)
     return parts
 
@@ -2423,6 +2447,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
     rec_by_line = {r["_line"]: r for r in records if main(r) and isinstance(r.get("_line"), int)}
     placed: dict = {}  # (key: the copies put back)
     claimed: dict = {}  # (key: the first copy of each record that holds it)
+    unowned: dict = {}  # (key: a prompt's copies sent after every record of it was answered)
     aligned: dict = {}  # (each merged copy's line: the record each of its parts is a copy of)
     copies_on = collections.Counter(copy_lines.get(id(blocks), -1) for _, blocks in copies) if copy_lines else {}
 
@@ -2506,7 +2531,15 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
             # file holds after them: what is copied there was sent with that
             # prompt, of a message lost before it)
             gap_after = lambda line: prompt_gaps[n] if (n := bisect.bisect_right(prompt_gaps, line)) < len(prompt_gaps) else 1 << 62
-            own = [[k for k in pos[key] if line < copy_lines.get(id(copies[k][1]), -1) < min(until, gap_after(line))] for line, until in zip(lines_, [*lines_[1:], 1 << 62])]
+            if key[0] == "user" and plain_prompt(key):
+                # (a prompt is copied when it is sent, before the reply to it
+                # is recorded: a copy after that reply is a later prompt's)
+                replied = sorted(r["_line"] for r in records if main(r) and r.get("type") == "assistant" and isinstance(r.get("_line"), int))
+                reply_after = lambda line: replied[n] if (n := bisect.bisect_right(replied, line)) < len(replied) else 1 << 62
+            else:
+                reply_after = lambda line: 1 << 62
+            lone = lambda k: copies_on.get(copy_lines.get(id(copies[k][1]), -1), 0) <= 1  # (merged copies can come after the reply)
+            own = [[k for k in pos[key] if line < copy_lines.get(id(copies[k][1]), -1) < min(until, gap_after(line), reply_after(line) if lone(k) else 1 << 62)] for line, until in zip(lines_, [*lines_[1:], 1 << 62])]
             for j, (line, until) in enumerate(zip(lines_, [*lines_[1:], 1 << 62])):
                 if not own[j] and (g := gap_after(line)) < until:
                     # (none before that prompt: a file that copies a reply
@@ -2560,6 +2593,14 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                         own[j - 1], fit = fit[:-1], fit[-1:]
                     if fit:
                         own[j] = [*fit, *own[j][len(group) :]]
+            if key[0] == "user" and plain_prompt(key) and len(at_) == len(text_at[key]):
+                # (a prompt's copy no record of it was sent with: one lost)
+                # (before the first record of it only where a reply stands
+                # between: a copy can be written just before its record)
+                loose = [k for k in pos[key] if not any(k in o for o in own) and lone(k) and (
+                    (cl := copy_lines.get(id(copies[k][1]), -1)) > lines_[0] or (cl >= 0 and reply_after(cl) < lines_[0]))]
+                if loose:
+                    unowned[key] = set(loose)
             for n, mine in zip(at_, own):
                 if mine:
                     name = (*key, n)
@@ -3085,7 +3126,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                         and min(claimed[key]) < k and not any(c > k for c in placed.get(key, ()))
                         and (key[0] != "user" or sent_here(copies[k][1], i))
                     )
-                    if key in present and not (inside and key[0] not in ("call", "result") and ((spare.get(key, 0) > 0 and k not in claimed.get(key, ())) or later or sent_again(key))):
+                    if key in present and not (inside and key[0] not in ("call", "result") and ((spare.get(key, 0) > 0 and k not in claimed.get(key, ())) or later or sent_again(key) or k in unowned.get(key, ()))):
                         return False
                     if spare.get(key, 0) > 0:
                         spare[key] -= 1  # (one sending of it, counted)
@@ -3274,7 +3315,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
             kept = []
             # (a text said more than once: its records' own copies are theirs,
             # the rest can be put back)
-            over = lambda key: key is not None and key in pos and (len(claimed[key]) if key in claimed else held.get(key, 0) - never_copied.get(key, 0)) + shown.get(key, 0) >= sendings(pos[key])
+            over = lambda key: key is not None and key in pos and (shown.get(key, 0) >= len(unowned[key]) if key in unowned else (len(claimed[key]) if key in claimed else held.get(key, 0) - never_copied.get(key, 0)) + shown.get(key, 0) >= sendings(pos[key]))
             for r in added:
                 content = (r.get("message") or {}).get("content")
                 whole = (
@@ -4942,6 +4983,8 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
                 open_calls.discard(near[0].get("uuid"))  # (one record per call)
                 if ids & set(near[0].get("_result_copies") or ()):
                     near[0]["_cut_results"] = set(near[0].get("_cut_results") or ()) | ids
+                    if not r.get("kind") and len(cut_parent(r)) < 36:
+                        near[0]["_cut_unsure"] = set(near[0].get("_cut_unsure") or ()) | ids
                 else:
                     r["_covered_by_note"] = True
                     near[0]["_lost_results"] = set(near[0].get("_lost_results") or ()) | ids
@@ -4959,6 +5002,8 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
             if ids & set(call.get("_result_copies") or ()):
                 r["_covered"] = True
                 call["_cut_results"] = set(call.get("_cut_results") or ()) | ids
+                if not r.get("kind") and len(cut_parent(r)) < 36:
+                    call["_cut_unsure"] = set(call.get("_cut_unsure") or ()) | ids
             elif ids & set(call.get("_lost_results") or ()):
                 r["_covered"] = r["_covered_by_note"] = True
                 call["_lost_cut"] = set(call.get("_lost_cut") or ()) | ids
@@ -5565,6 +5610,24 @@ def other_live_branch(records: list[dict], chain: list[dict]) -> bool:
     return False
 
 
+def _empty_root(r: dict, records: list[dict]) -> bool:
+    """A message that starts no conversation and holds nothing to show, after
+    messages that do: it is not where the session ended."""
+    if r.get("parentUuid") is not None:
+        return False
+    message = r.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str):
+        if content.strip():
+            return False
+    elif isinstance(content, list):
+        if any(isinstance(b, dict) and (b.get("type") in ("tool_use", "tool_result", "image", "document") or str(b.get("text") or b.get("thinking") or "").strip()) for b in content):
+            return False
+    elif content is not None:
+        return False
+    return any(x is not r and _is_main_message(x) for x in records)
+
+
 def active_chain(records: list[dict], since_compact: bool) -> list[dict]:
     """The messages of the branch the session ended on, in order.
 
@@ -5581,7 +5644,7 @@ def active_chain(records: list[dict], since_compact: bool) -> list[dict]:
         (
             r
             for r in reversed(records)
-            if _is_main_message(r)
+            if (_is_main_message(r) and not _empty_root(r, records))
             or (
                 r.get("type") == "attachment"
                 and not r.get("isSidechain")
@@ -6514,6 +6577,7 @@ def build_turns(chain: list[dict], opts, subagent: bool = False) -> list[Turn]:
     closed_early = [False]  # (a rebuilt part ended before its marked end)
     thoughts_shown: list[str] = []  # (Claude's thinking shown whole from a copy, latest last)
     partial_seen = [False]  # (the record just shown holds a cut copy's text)
+    unread_at = [-1]  # (the turn where a record cut before saying what it was was shown)
 
     def partial_note() -> None:
         """Said right after a message read from a cut copy."""
@@ -6702,6 +6766,8 @@ def build_turns(chain: list[dict], opts, subagent: bool = False) -> list[Turn]:
         if rtype == "corrupt":
             if rec.get("_covered") and not (rec.get("_covered_by_note") and opts.tools == "none"):
                 continue  # (shown from its copy with the call)
+            if rec.get("kind") in (None, "", "assistant", "call") and not as_str(rec.get("text")).strip():
+                unread_at[0] = len(turns)
             kind, text = rec.get("kind"), as_str(rec.get("text"))
             lost = "could not be read: the transcript is damaged here"
             unsure = "> ⚠️\U000f4e01 _The transcript is damaged here, so it can't be confirmed that the user typed this._"
@@ -6950,7 +7016,7 @@ def build_turns(chain: list[dict], opts, subagent: bool = False) -> list[Turn]:
                                 else:
                                     add("assistant", "> ⚠️\U000f4e01 _Records are missing from the transcript here; they held tool calls (tool calls aren't shown with these settings)._", ts)
                         elif opts.tools != "none" and not (rejected or (opts.tools == "summary" and b.get("is_error"))):
-                            fate = "is damaged" if rec.get("_calls_cut") else "was lost"
+                            fate = "is damaged" if rec.get("_calls_cut") else "was lost, or is the one above that could not be read" if unread_at[0] >= len(turns) - 1 else "was lost"
                             if opts.tools == "full":
                                 add("assistant", f"> ⚠️\U000f4e01 _A tool call is missing here: its record {fate}, and only its result shows that it ran._", ts)
                             else:
@@ -7102,6 +7168,8 @@ def build_turns(chain: list[dict], opts, subagent: bool = False) -> list[Turn]:
                 copy = rec.get("_result_copies", {}).get(latest_call) if latest_call else None
                 # (lost with records lost whole, not cut off)
                 lost_whole = latest_call not in rec.get("_cut_results", ()) and (bool(rec.get("_gap_after")) or bool(copy and latest_call not in partly_read))
+                if not lost_whole and latest_call in rec.get("_cut_unsure", ()):
+                    lost_whole = None  # (taken for its damaged record only by where a record cut short stands)
                 receipt = copy and (tool_result_text(copy).startswith("Fork started") or (name in AGENT_TOOLS and tool_result_text(copy).startswith(ASYNC_LAUNCH_PREFIX)))
                 report = copy and not receipt and name in AGENT_TOOLS and not copy.get("is_error")
                 pending = latest_call and latest_call not in answered_calls and name != "SubagentHandback"
@@ -7115,7 +7183,7 @@ def build_turns(chain: list[dict], opts, subagent: bool = False) -> list[Turn]:
                     def show_report(name=name, call=latest_call, copy=copy, lost_whole=lost_whole, ts=ts):
                         task = agent_tasks.get(call, "")
                         which = f"the result of the {name} call ({one_line(task, 80)})" if task.strip() else f"this {name} call's result"
-                        add("assistant", f"> ⚠️\U000f4e01 _The record of {which} {'was lost' if lost_whole else 'is damaged'}; its copy, from the conversation Claude Code sent to the model, {CUT_COPY if copy.get('_partial') else 'follows'}._", ts)
+                        add("assistant", f"> ⚠️\U000f4e01 _The record of {which} {'was lost' if lost_whole else 'was lost or is damaged' if lost_whole is None else 'is damaged'}; its copy, from the conversation Claude Code sent to the model, {CUT_COPY if copy.get('_partial') else 'follows'}._", ts)
                         aid = re.search(r"\bagentId: ([\w-]{6,40})", tool_result_text(copy))
                         agent_report("Report from subagent" + (f": {one_line(task, 120)}" if task.strip() else "") + (f" ({aid.group(1)})" if aid else ""), tool_result_text(copy), ts)
                     held_reports.setdefault(msg_key, []).append((call_order.get(latest_call, (None, 1 << 30))[1], show_report))
@@ -7133,7 +7201,7 @@ def build_turns(chain: list[dict], opts, subagent: bool = False) -> list[Turn]:
                         # calls, in their order among the results recorded)
                         def show_copy(name=name, call=latest_call, copy=copy, lost_whole=lost_whole, ts=ts):
                             out = tool_result_text(copy)
-                            add("assistant", f"> ⚠️\U000f4e01 _The record of this {name} call's result {'was lost' if lost_whole else 'is damaged'}; its copy, from the conversation Claude Code sent to the model, {CUT_COPY if copy.get('_partial') else 'follows'}._", ts)
+                            add("assistant", f"> ⚠️\U000f4e01 _The record of this {name} call's result {'was lost' if lost_whole else 'was lost or is damaged' if lost_whole is None else 'is damaged'}; its copy, from the conversation Claude Code sent to the model, {CUT_COPY if copy.get('_partial') else 'follows'}._", ts)
                             label = "Tool error" if copy.get("is_error") else "Tool result"
                             of = which_call(call)
                             label += f": {name} ({html.escape(of, quote=False)})" if of else f": {name}"
@@ -7142,7 +7210,7 @@ def build_turns(chain: list[dict], opts, subagent: bool = False) -> list[Turn]:
                     elif copy:
                         out = tool_result_text(copy)
                         failed = f" It did not succeed: {one_line(R(out), 200)}" if copy.get("is_error") else ""
-                        fate = "was lost" if lost_whole else "is damaged"
+                        fate = "was lost" if lost_whole else "was lost or is damaged" if lost_whole is None else "is damaged"
                         if copy.get("is_error") and out.lstrip().startswith(REJECTED_PREFIX):
                             add("assistant", f"> ⚠️\U000f4e01 _The record of this {name} call's result {fate}; the copy Claude Code sent to the model shows the human rejected the call, so it never ran._", ts)
                         else:
@@ -9823,6 +9891,7 @@ CODE_STATUS = ("used", "unused", "spent", "available", "valid", "invalid", "acti
 # (one item: a code, or digits spaced in two groups)
 RECOVERY_TOKEN_RE = re.compile(r"(?<![\w#.-])(?:\d{3,5} \d{3,5}(?![\w-])|[0-9a-f]{4,6} [0-9a-f]{4,6}(?![\w-])|[0-9a-zA-Z]{1,12}(?:-[0-9a-zA-Z]{1,12})*)(?![\w-])")
 # `root pw X`, `(pw X)`, `admin, pass X`: a short name for a password, before a value
+SECRET_MAP_RE = re.compile(r"(?im)^([ \t]*(?:-[ \t]+)?(?:secrets|credentials|passwords|tokens|api[_-]?keys)[ \t]*:[ \t]*\r?\n)((?:[ \t]+[^\n]*(?:\n|$))+)")
 PW_SHORT_RE = re.compile(r"((?:^|(?<=[\s(,/]))(?:pw|pass)[ \t]+[\"'`]?)([^\s\"'`,;)]{6,64})(?=[\"'`]?(?:[\s,;)]|\.(?:\s|$)|$))")
 INLINE_HINT_RE = re.compile(r"(?i)passw|logins|creds|credentials")
 INLINE_PASSWORDS_RE = re.compile(
@@ -10694,6 +10763,20 @@ class Redactor:
         self.count += 1
         return m.group(1) + MASK
 
+    def secret_maps(self, text: str) -> str:
+        """`secrets:` in YAML, its entries indented below it: each value that
+        reads as a generated secret, whatever its own key is called."""
+        def block(m: re.Match) -> str:
+            def entry(e: re.Match) -> str:
+                value = e.group(2).strip("\"'")
+                if MASK in value or value.startswith(("$", "{", "<", "/", "~", ".")) or len(value) < 6 or not (generated_word(value) or human_password(value) or (len(value) >= 8 and re.search(r"\d", value) and re.search(r"[A-Za-z]", value) and not looks_fake(value))) or not should_mask("secret", "token", value, "quoted"):
+                    return e.group(0)
+                self.remember(value, password=True)
+                self.count += 1
+                return e.group(1) + e.group(2).replace(value, MASK)
+            return m.group(1) + re.sub(r"(?m)^([ \t]+(?:-[ \t]+)?[\w.-]{1,60}:[ \t]+)([^\s#]{6,200})(?=[ \t]*(?:#.*)?\r?$)", entry, m.group(2))
+        return SECRET_MAP_RE.sub(block, text)
+
     def inline_passwords(self, text: str) -> str:
         """`Passwords: root=X, admin=Y`, `passwords (root / admin): X / Y`,
         `Password: root=X`: each account's password on the label's line,
@@ -10907,6 +10990,8 @@ class Redactor:
             text = self.told_below(text)
         if re.search(r"(?i)(?:key|token|secret|password)s|credentials|logins", text):
             text = self.key_lists(text)
+            if re.search(r"(?i)(?:secrets|credentials|passwords|tokens|keys)[ \t]*:[ \t]*\r?\n", text):
+                text = self.secret_maps(text)
         if re.search(r"(?i)assword|asswd|assphrase|(?:secret|token|key)[ \t*`\"']{0,20}(?:[|,;\t\r\n]|$)|\bpass[ \t]*\||(?:secret|token|key)s?[^|\n]{0,40}\||\b(?:credentials?|creds|log-?ins?|details|sign-?in)[ \t*`]{0,6}\|", text):
             def worded(m: re.Match) -> str:
                 def all_masked(words: str) -> str:

@@ -2851,3 +2851,75 @@ class Round114(Base):
             self.assertTrue(ordered(body, ["PRM0x", "RPL0a plain answer", "PRM1x", "RPL1a"]), body)
         body, _, _ = self.built(["thintr", "think", "intr"], True, True, {9: 64, 10: None}, "ct", extra=("--thinking",))
         self.assertTrue(ordered(body, ["THK1t", "RPL1t thought answer", "PRM2x"]), body)
+
+
+class Round115(Base):
+    """Round 115's findings."""
+
+    built = Round112.built
+
+    def test_reminder_tags_the_human_wrote_kept(self):
+        s = Session()
+        s.prompt("Claude Code put this in my file, why?\n\n<system-reminder>\nThe TodoWrite tool hasn't been used recently. KEEP_A\n</system-reminder>\n\nShould I delete it?")
+        s.reply("That block is injected by Claude Code.")
+        s.prompt([{"type": "text", "text": "Here is my template: <system-reminder>KEEP_B rules</system-reminder> — does it work?"}])
+        s.reply("Yes.")
+        s.prompt("<system-reminder>EDGE_HEAD said by Claude Code</system-reminder>\nPRM3 real words\n<system-reminder>EDGE_TAIL too</system-reminder>")
+        s.reply("ok")
+        out, err, code = self.run_tool(s.write(self.dir / "rem"))
+        self.assertEqual(code, 0, err)
+        for t in ("KEEP_A", "KEEP_B rules", "Should I delete it?", "PRM3 real words"):
+            self.assertIn(t, out)
+        self.assertNotIn("EDGE_HEAD", out)
+        self.assertNotIn("EDGE_TAIL", out)
+
+    def test_whole_copies_glued_after_a_cut_one_read(self):
+        s, _ = layouts.build(["thintr", "plain", "multi", "par"], True)
+        L = s.jsonl()
+        a = list(L)
+        a[22] = a[22][:250] + a[23]
+        del a[23]
+        del a[21]
+        b = list(L)
+        b[21] = b[21][:44] + b[22] + b[23]
+        del b[22:24]
+        for name, lines in (("g1", a), ("g2", b)):
+            out, err, code = self.run_tool(s.write(self.dir / name, lines), "--tools", "full")
+            self.assertEqual(code, 0, err)
+            self.assertTrue(ordered(out, ["OUTA3p first", "OUTB3p second", "RPL3p both"]), out)
+
+    def test_values_under_a_yaml_secrets_key_masked(self):
+        r = session.load_tool().Redactor(True)
+        shown = r.text("config:\n  secrets:\n    db: Yaml5ecret\n    other: Zq8mWx3rT9\n    host: db01.local\n    name: postgres\n")
+        for secret in ("Yaml5ecret", "Zq8mWx3rT9"):
+            self.assertNotIn(secret, shown)
+        for kept in ("db01.local", "postgres"):
+            self.assertIn(kept, shown)
+
+    def test_repeated_prompt_rebuilt_from_its_own_copy(self):
+        for kinds, damage in (
+            (["again", "againtool", "again"], {1: None, 3: None}),
+            (["again", "again"], {0: None, 5: None}),
+        ):
+            body, _, _ = self.built(kinds, False, True, damage, "rp" + "".join(map(str, damage)))
+            self.assertEqual(body.count("go on please"), kinds.count("again") + kinds.count("againtool"), body)
+            self.assertNotIn("hold nothing more", body)
+
+    def test_whole_copy_after_a_cut_copy_on_its_line_read(self):
+        body, _, _ = self.built(["par"], True, True, {6: None, 7: 308}, "gp", glue=(7,))
+        self.assertTrue(ordered(body, ["OUTA0p first", "was lost", "OUTB0p second", "RPL0p both"]), body)
+        body, _, _ = self.built(["tool"], True, True, {4: None, 7: 20, 9: 163}, "gt", glue=(9,))
+        self.assertTrue(ordered(body, ["OUT0c result", "RPL0c done", "RPL1z"]), body)
+        self.assertIn("result was lost or is damaged", body)  # (a record cut short only stands where it might have been)
+
+    def test_empty_orphan_record_last_does_not_hide_the_conversation(self):
+        s, _ = layouts.build(["plain"], True)
+        for name, extra in (("e1", '{"parentUuid":null,"isSidechain":false,"message":{"role":"user","content":[]},"type":"user","uuid":"zz"}'),
+                            ("e2", '{"isSidechain":false,"message":{"role":"assistant","content":[null]},"type":"assistant","uuid":"zy"}')):
+            out, err, code = self.run_tool(s.write(self.dir / name, [*s.jsonl(), extra]))
+            self.assertEqual(code, 0, err)
+            self.assertTrue(ordered(out, ["PRM0x", "RPL0a", "RPL1z"]), out)
+
+    def test_missing_call_note_allows_the_unread_record_above(self):
+        body, _, _ = self.built(["par"], False, True, {3: 112, 6: None, 7: 118}, "uc")
+        self.assertTrue(ordered(body, ["could not be read", "OUTB0p second", "or is the one above that could not be read", "OUTA0p first", "RPL0p both"]), body)
