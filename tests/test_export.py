@@ -3278,3 +3278,79 @@ class Round120(Base):
             self.assertEqual(code, 0, err)
             self.assertIn("BO02 clean" if name == "after-message" else "Set model to MDL01 opus", out, name)
             self.assertNotIn("</loca", out)
+
+
+class Round121(Base):
+    """Round 121's findings."""
+
+    def _two_turns(self, thinking=False):
+        s = Session()
+        s.prompt("P01 please look")
+        first = s.assistant({"type": "thinking", "thinking": "THK01 pondering the question", "signature": "sig"}) if thinking else []
+        fin = s.reply("F01 done looking at everything here")
+        s.prompt("P02 next thing", copy=False)
+        s.copy("user", [{"type": "text", "text": "P02 next thing"}])
+        s.copy("assistant", [*first, *fin])
+        s.reply("F02 the end")
+        return s
+
+    def test_raw_control_character_in_a_message_is_read(self):
+        # (a raw TAB, NUL or other control character inside a string: the
+        # record is whole otherwise, and is shown, not called damaged)
+        for name, ch in (("tab", "\t"), ("nul", "\x00"), ("soh", "\x01")):
+            s = self._two_turns()
+            lines = s.jsonl()
+            at = next(i for i, x in enumerate(lines) if "P02 next" in x and '"uuid"' in x)
+            lines[at] = lines[at].replace("P02 next", "P02" + ch + "next")
+            out, err, code = self.run_tool(s.write(self.dir / name, lines))
+            self.assertEqual(code, 0, err)
+            self.assertNotIn("could not be read", out, name)
+            self.assertNotIn("damaged", err, name)
+            self.assertTrue(ordered(out, ["P01 please", "F01 done", "next thing", "F02 the end"]), (name, out))
+
+    def test_record_cut_then_written_again_whole_is_shown_once(self):
+        for name, marker, thinking in (("think", "THK01 pondering", True), ("reply", "F01 done looking", False), ("prompt", "P02 next thing", False)):
+            s = self._two_turns(thinking)
+            lines = s.jsonl()
+            at = next(i for i, x in enumerate(lines) if marker in x and '"uuid"' in x)
+            cut = lines[at][: lines[at].index(marker) + len(marker) - 3]
+            out, err, code = self.run_tool(s.write(self.dir / name, lines[:at] + [cut] + lines[at:]), "--thinking")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(out.count(marker), 1, (name, out))
+            self.assertNotIn("could not be read", out, name)
+            self.assertTrue(ordered(out, ["P01 please", "F01 done", "P02 next", "F02 the end"]), (name, out))
+
+    def test_record_with_a_key_changed_in_place_is_rebuilt(self):
+        # (one line still valid JSON, but a key or kind garbled, or its
+        # uuid or content gone: what it held comes from the copies)
+        def plain():
+            s = Session()
+            s.prompt("P01 please look")
+            fin = s.reply("F01 done looking at everything here")
+            s.prompt("P02 next thing", copy=False)
+            s.copy("user", [{"type": "text", "text": "P02 next thing"}])
+            s.copy("assistant", fin)
+            s.reply("F02 the end")
+            return s
+
+        cases = (
+            ("type", "P02 next", lambda x: x.replace('"type":"user"', '"type":"usXr"')),
+            ("msgkey", "P02 next", lambda x: x.replace('"message"', '"mXssage"')),
+            ("contentkey", "F01 done", lambda x: x.replace('"content"', '"cXntent"')),
+            ("textkey", "F01 done", lambda x: x.replace('"text":"F01', '"tXxt":"F01')),
+            ("nullcontent", "F01 done", lambda x: json.dumps({**json.loads(x), "message": {**json.loads(x)["message"], "content": None}}, separators=(",", ":"))),
+            ("midline", "F01 done", lambda x: x.replace('"text":"F01', '"text":XF01')),
+            ("parentkey", "F02 the end", lambda x: x.replace('"parentUuid"', '"parenXUuid"')),
+            ("nouuid", "F02 the end", lambda x: json.dumps({k: v for k, v in json.loads(x).items() if k != "uuid"}, separators=(",", ":"))),
+            ("finalcolon", "F02 the end", lambda x: x.replace('"text":"F02', '"text"X"F02')),
+            ("finalblocktype", "F02 the end", lambda x: x.replace('"type":"text","text":"F02', '"type":"tXxt","text":"F02')),
+        )
+        for name, marker, change in cases:
+            s = plain()
+            lines = s.jsonl()
+            at = next(i for i, x in enumerate(lines) if marker in x and '"uuid"' in x)
+            lines[at] = change(lines[at])
+            out, err, code = self.run_tool(s.write(self.dir / name, lines))
+            self.assertEqual(code, 0, err)
+            self.assertTrue(ordered(out, ["P01 please", "F01 done", "P02 next", "F02 the end"]), (name, out))
+            self.assertEqual(out.count("F01 done"), 1, (name, out))

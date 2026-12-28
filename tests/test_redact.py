@@ -324,3 +324,16 @@ class Round120Secrets(unittest.TestCase):
         first = r.text("config:\npassword = hunter2horse\n")
         self.assertNotIn("hunter2horse", first)
         self.assertNotIn("hunter2horse", r.echo(r.text("Done: I see hunter2horse is now set.")))
+
+
+class Round121Secrets(unittest.TestCase):
+    def test_passphrase_in_quotes_in_prose_and_odd_aws_key_id(self):
+        for text, value in (
+            ('use passphrase "blue anchor tiger 77"', "blue anchor tiger"),
+            ('use password "blue anchor tiger 77"', "blue anchor tiger"),
+            ('use passphrase "hunter2"', "hunter2"),
+            ("aws_access_key_id = AKIAQX7Z3MPLW4NRT2VBX", "AKIAQX7Z3MPLW4NRT2VBX"),
+        ):
+            self.assertNotIn(value, masked(text))
+        for text in ('use password "you set earlier"', 'use the password "from the vault"', 'enter password "as shown below"', 'with password "same as above"', "aws_access_key_id = AKIAIOSFODNN7EXAMPLE", "use password field instead"):
+            self.assertEqual(masked(text), text)

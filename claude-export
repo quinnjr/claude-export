@@ -232,9 +232,17 @@ def _loads(line: str):
     try:
         if any(m in line for m in OWN_MARKS) or "\\udb" in line or "\\uDB" in line:
             line = NOTE_MARK_RE.sub("\ufffd", line)  # (not removed: what is around it could join into another)
-        return json.loads(line)
+        try:
+            return json.loads(line)
+        except ValueError:
+            if not CONTROL_CHAR_RE.search(line):
+                raise
+            return json.loads(line, strict=False)  # a raw control character inside a string: the rest is whole
     except (ValueError, RecursionError):  # RecursionError: absurdly deep nesting
         return None
+
+
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f]")
 
 
 def summarize_session(profile: str, path: Path) -> SessionInfo:
@@ -1145,7 +1153,7 @@ def glued_lines(fh):
 # Another record starting on the same line: not a nested value (after `[ , :`),
 # or of a type that only whole records have. (Quotes inside text are escaped.)
 NEXT_RECORD_RE = re.compile(
-    r'(?<=[^\[,:\s])\{"(?:type|uuid)":"|\{"type":"(?:queue-operation|ai-title|custom-title|summary|last-prompt|file-history-snapshot|api-request[\w-]*|data-flow[\w-]*)"'
+    r'(?<=[^\[,:\s])\{"(?:type|uuid)":"(?!(?:text|thinking|redacted_thinking|tool_use|tool_result|image|document)")|\{"type":"(?:queue-operation|ai-title|custom-title|summary|last-prompt|file-history-snapshot|api-request[\w-]*|data-flow[\w-]*)"'
 )
 
 
@@ -1245,7 +1253,90 @@ def json_string_end(text: str, start: int) -> int:
     return len(text)
 
 
-def damaged_records(line: str, number: int) -> list[dict]:
+RECORD_KEYS = ("parentUuid", "logicalParentUuid", "isSidechain", "message", "type", "uuid", "timestamp", "sessionId", "attachment", "subtype", "content", "isMeta", "toolUseResult", "promptId", "isCompactSummary")
+MESSAGE_KEYS = ("role", "content", "model", "type")
+ATTACHMENT_KEYS = ("type", "prompt", "content")
+BLOCK_KEYS = ("type", "text", "thinking", "signature", "name", "input", "tool_use_id", "content", "is_error", "source", "title", "data")
+BLOCK_TYPES = ("text", "thinking", "redacted_thinking", "tool_use", "tool_result", "image", "document")
+
+
+def near(a: str, b: str) -> bool:
+    """One or two characters changed in place: `"usXr"` for `"user"`."""
+    return a != b and len(a) == len(b) >= 4 and sum(x != y for x, y in zip(a, b)) <= min(2, len(b) // 4)
+
+
+def garbled(d, known: tuple) -> bool:
+    """A key of d one or two characters off one it should have, and lacking that one."""
+    return isinstance(d, dict) and any(k not in d and any(near(x, k) for x in d) for k in known)
+
+
+def mended_block(b):
+    """A block whose key or kind was garbled in place, read as the one it
+    was (`"tXtle"` as `"title"`, `"doXument"` as `"document"`)."""
+    if not isinstance(b, dict):
+        return b
+    b = {next((k for k in BLOCK_KEYS if k not in b and near(x, k)), x): v for x, v in b.items()}
+    t = b.get("type")
+    if isinstance(t, str) and t not in BLOCK_TYPES:
+        b["type"] = next((k for k in BLOCK_TYPES if near(t, k)), t)
+    return b
+
+
+def shape_broken(d: dict, line: str) -> bool:
+    """A record that reads as JSON but not as the record it was: a key or a
+    kind changed in place (`"mXssage"`, `"type":"usXr"`), its uuid or its
+    content gone. Such a line is damaged; read like one cut short, what it
+    still holds is kept and the rest comes from the copies."""
+    kind = d.get("type")
+    message = d.get("message")
+    if garbled(d, RECORD_KEYS) or garbled(message, MESSAGE_KEYS) or garbled(d.get("attachment"), ATTACHMENT_KEYS):
+        return True
+    if isinstance(kind, str) and kind not in ("user", "assistant", "attachment", "system") and any(near(kind, k) for k in ("user", "assistant", "attachment", "system")):
+        return True
+    if kind == "system" and isinstance(d.get("subtype"), str) and d["subtype"] != "compact_boundary" and near(d["subtype"], "compact_boundary"):
+        return True
+    if "message" in d and kind not in ("user", "assistant"):
+        return True
+    if "attachment" in d and kind != "attachment":
+        return True
+    if kind not in ("user", "assistant", "attachment", "system"):
+        return not isinstance(kind, str) and line.startswith(RECORD_START)
+    if not isinstance(d.get("uuid"), str):
+        return True
+    if "parentUuid" not in d and "logicalParentUuid" not in d:
+        # (its link's key garbled, `"parenXUuid"`; with no such key at all
+        # it is a stray line, not a damaged one)
+        return any(len(k) == len(t) and sum(a != b for a, b in zip(k, t)) <= 2 for k in d for t in ("parentUuid", "logicalParentUuid"))
+    if kind == "attachment":
+        a = d.get("attachment")
+        return not isinstance(a, dict) or not isinstance(a.get("type"), str) or (a["type"] == "queued_command" and "prompt" not in a) or (a["type"] != "queued_command" and near(a["type"], "queued_command"))
+    if kind == "system":
+        return False
+    if not isinstance(message, dict) or message.get("role") != kind:
+        return True
+    content = message.get("content")
+    if isinstance(content, str):
+        return kind == "assistant" or not content  # (Claude's are blocks; a prompt says something)
+    if not isinstance(content, list):
+        return True
+    return any(block_broken(b) for b in content)
+
+
+def block_broken(b) -> bool:
+    """A content block missing what its kind must hold (`"tXxt"` for `"text"`)."""
+    if not isinstance(b, dict) or not isinstance(b.get("type"), str):
+        return True
+    t = b["type"]
+    if garbled(b, BLOCK_KEYS) or (t not in BLOCK_TYPES and any(near(t, k) for k in BLOCK_TYPES)):
+        return True
+    if (t == "text" and not isinstance(b.get("text"), str)) or (t == "thinking" and not isinstance(b.get("thinking"), str)):
+        return True
+    if t == "tool_use" and not (isinstance(b.get("id"), str) and isinstance(b.get("name"), str) and isinstance(b.get("input"), dict)):
+        return True
+    return t == "tool_result" and not isinstance(b.get("tool_use_id"), str)
+
+
+def damaged_records(line: str, number: int, broken: bool = False) -> list[dict]:
     """Stand-ins for the records on a line that was cut off mid-write: their
     links, so the chain stays intact, and the text that can still be read."""
     line = NOTE_MARK_RE.sub("\ufffd", line)
@@ -1279,6 +1370,9 @@ def damaged_records(line: str, number: int) -> list[dict]:
             "_part": part[:4000],  # (as written: to tell a cut copy of a record the file holds whole)
         }
         recovered = recovered_record(part, {**base, "_recovered": True})
+        held = (recovered or {}).get("message")
+        if broken and recovered and (not isinstance(held, dict) or not isinstance(held.get("content"), (str, list)) or (isinstance(held["content"], list) and any(block_broken(b) for b in held["content"]))):
+            recovered = None  # (a key changed in place: not what the record said; read as damaged)
         if recovered:
             found.append(recovered)
             continue
@@ -1317,6 +1411,13 @@ def damaged_records(line: str, number: int) -> list[dict]:
                 t = cut_json_string(part[m.end() : end])
                 if t is not None:
                     texts.append(t)
+        if kind in ("user", "assistant") and broken and not texts:
+            # (a key or kind of a text block garbled in place: `"tXxt":"…"`)
+            for m in re.finditer(r'\{"([^"\\]{4})":"([^"\\]{4})","([^"\\]{4})":"|"text"[^"\\,]"', part):
+                if (m.group(1) is None or all(g == w or near(g, w) for g, w in zip(m.groups(), ("type", "text", "text")))) and not nested(m.start()):
+                    t = cut_json_string(part[m.end() : json_string_end(part, m.end())])
+                    if t is not None and t not in texts:
+                        texts.append(t)
         if kind == "thinking":
             # (what can still be read of Claude's thinking)
             for m in re.finditer(r'"type":"thinking","thinking":"', part):
@@ -1341,7 +1442,7 @@ def damaged_records(line: str, number: int) -> list[dict]:
                 texts = texts[:1] if not re.search(r'"content":\[', own) else texts  # (a string: the tool's own copy, cut, may follow)
         text = "\n\n".join(t for t in texts if t.strip())
         whole = closed_message(part) if kind in ("user", "assistant") else None
-        attached = [n for b in whole.get("content") or [] if (n := attachment_note(b))] if whole and isinstance(whole.get("content"), list) and kind == "user" else []
+        attached = [n for b in whole.get("content") or [] if (n := attachment_note(mended_block(b) if broken else b))] if whole and isinstance(whole.get("content"), list) and kind == "user" else []
         found.append(
             {
                 **base,
@@ -1356,7 +1457,7 @@ def damaged_records(line: str, number: int) -> list[dict]:
                     json_string_end(part, m.end()) < len(part) for m in re.finditer(r'(?:"role":"user","content"|"type":"queued_command","prompt"):"', part)
                 )) or (bool(text.strip()) and whole is not None),
                 **({"_attached": attached} if attached else {}),
-                **({"_attached_first": True} if attached and next((b.get("type") for b in whole["content"] if isinstance(b, dict) and (b.get("type") == "text" or attachment_note(b))), "") != "text" else {}),
+                **({"_attached_first": True} if attached and next((b.get("type") for b in (mended_block(x) if broken else x for x in whole["content"]) if isinstance(b, dict) and (b.get("type") == "text" or attachment_note(b))), "") != "text" else {}),
                 "harness": '"isMeta":true' in part or '"isCompactSummary":true' in part or re.search(r'"origin":\{"kind":"(?!human"|(?:h(?:u(?:m(?:a(?:n)?)?)?)?)?$)', part) is not None,
                 # The fields that name the sender are written after the text.
                 "sender_known": '"origin":{"kind":"human"' in part or '"userType"' in part,
@@ -1492,6 +1593,8 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
     first_at: dict[str, dict] = {}  # (each record as first written, by uuid)
     renamed: dict[str, str] = {}  # (a uuid written again elsewhere: the name its later copy goes by)
     written: dict[str, bytes] = {}  # (a digest of each record's line, by uuid: the same record written again adds nothing)
+    broken = False
+    last_cut = None  # (the line before, if it was one record cut off: its number, its text, where its records start)
     with open_regular(path, "r", encoding="utf-8-sig", errors="replace") as fh:
         for number, line, _, _ in glued_lines(fh):
             line = line.strip(" \t\r\n\ufeff") if "\ufeff" in line[:8] or "\ufeff" in line[-8:] else line  # (byte-order marks: no part of the record)
@@ -1534,6 +1637,19 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
             if not line.strip("\0 \t"):
                 continue  # (zeros left by a crash: no record)
             d = _loads(line)
+            # (written again with less, the uuid already read whole: see below)
+            broken = isinstance(d, dict) and not (isinstance(d.get("uuid"), str) and d["uuid"] in first_at) and shape_broken(d, line)
+            if broken:
+                # (read as a record cut short before its uuid, as one cut off
+                # mid-write: what follows it is then rebuilt from the copies)
+                # (its link lost too: kept whole, linked by its place)
+                at = line.find(',"uuid":"') if "parentUuid" in d or "logicalParentUuid" in d else -1
+                d, line = None, line[:at] if at > 0 else line.rstrip()[:-1]
+            if isinstance(d, dict) and last_cut is not None and last_cut[0] == number - 1 and len(last_cut[1]) >= 40 and len(line) > len(last_cut[1]) and line.startswith(last_cut[1]):
+                # (the line before was this record cut off as it was being
+                # written, then written again whole: the cut one adds nothing)
+                del records[last_cut[2]:]
+            last_cut = None
             if isinstance(d, dict):
                 for link in ("parentUuid", "logicalParentUuid"):
                     if d.get(link) is not None and not isinstance(d[link], str):
@@ -1590,12 +1706,27 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
                 # A cut-off record can share its line with a complete one.
                 if links is not None:
                     _ended_in_damage(line, links)
-                parts = damaged_records(line, number)
+                if not broken and line.startswith(RECORD_START) and line.count(RECORD_START) == 1:
+                    # (a whole record with a character changed mid-line, its
+                    # uuid written after the change: read as cut short before
+                    # it, as one cut off mid-write, and rebuilt from the copies)
+                    try:
+                        json.loads(line, strict=False)
+                    except json.JSONDecodeError as e:
+                        at = line.find(',"uuid":"', e.pos)
+                        if at > 0 and UUID_RE.match(line, at + 1) and line.rstrip().endswith("}"):
+                            line, broken = line[:at], True
+                    except (ValueError, RecursionError):
+                        pass
+                parts = damaged_records(line, number, broken)
                 for r in parts:
                     r.setdefault("_line", number)
                 known = {r["uuid"] for r in parts if r.get("type") != "corrupt" and isinstance(r.get("uuid"), str)}
+                at = len(records)
                 records.extend(parts)
                 records.extend(r for r in salvage_line(line) if isinstance(r.get("uuid"), str) and r["uuid"] not in known)
+                if line.startswith(RECORD_START) and all(r.get("type") == "corrupt" for r in records[at:]):
+                    last_cut = (number, line.rstrip(), at)
     # A damaged record that was written again in full is not lost.
     # (when the full copy comes later, it stands where the damaged one was:
     # the records written between them follow it)
@@ -8044,7 +8175,7 @@ SECRET_PART_TRIGGERS = [
     ("sshpass",), ("login",), ("secret-string",), ("put-parameter",), ("assword", "asswd", "assphrase", "asscode"), ("assword", "asswd", "assphrase", "asscode"), ("login",), ("AccountKey=",), ("keyName",), ("ookie:",), ("Password",), ("gh ",), ("gh ",), ("openssl",), ("openssl",), ("openssl",), ("gpg",), ("gpg",), ("Unseal Key",), ("private_key_id",), ("nemonic", "eed", "ecovery"), ("eed", "EED"), ("Env:", "env:"), ("assword", "ASSWORD", "assphrase", "asscode", "pw", "PW", "_pass", "key", "Key", "KEY", "token", "Token", "TOKEN", "secret", "Secret", "SECRET"), ("password-stdin",), ("secret", "vault", "cryptsetup"), ("twine",), ("login", "log-in", "cred", "asic"), ("secret",), ("$(",), ("passe",), ("authtoken", "doctl", "x11vnc", "wpa_passphrase", "rabbitmqctl", "mc", "mcli"), ("wifi-sec", "802-11-wireless"), ("openssl",), ("useradd", "usermod"), ("plink", "pscp", "psftp", "putty"), ("freerdp",), ("login(", "authenticate(", "connect(", "auth("), ("redis-cli",), ("mongo",), ("az ",), ("htpasswd",), ("htpasswd",), ("sudo",), ("uthorization",), ("://",),
     ("=",), ("%3f", "%26"),
     ("aws_secret_access_key", "aws_session_token"), ("sqlcmd", "mosquitto_", "ipmitool", "lftp"), ("storepass", "keypass"), ("ldap",), ("smbclient", "rpcclient"),
-    ("-password",), ("zip",), ("7z",), ("ssh-keygen",), ("chpasswd",), (":",), ("/",), ("assword", "identified"), ("set ", "set\t"), ("securestring",), ("chpasswd",), ("assword",), ("auth", "httpbasic", "credentials.basic"), ("assword", "assphrase", "asscode", "ASSWORD"), ("oken", "OKEN", "ey", "EY", "ecret", "ECRET"), ("curl",), (":_",), ("secret access key", "session token"), ("setx", "config set"), ("<<<",), ("key", "token", "secret is"), ("assword=", "assphrase="), ("assword", "assphrase"), ("assword=", "assphrase="), ("assword", "pass:", "pwd:"),
+    ("-password",), ("zip",), ("7z",), ("ssh-keygen",), ("chpasswd",), (":",), ("/",), ("assword", "identified"), ("set ", "set\t"), ("securestring",), ("chpasswd",), ("assword",), ("auth", "httpbasic", "credentials.basic"), ("assword", "assphrase", "asscode", "ASSWORD"), ("oken", "OKEN", "ey", "EY", "ecret", "ECRET"), ("curl",), (":_",), ("secret access key", "session token"), ("setx", "config set"), ("<<<",), ("key", "token", "secret is"), ("assword=", "assphrase="), ("assword", "assphrase"), ("assword=", "assphrase="), ("assword", "assphrase", "asscode"), ("access_key_id", "accesskeyid"), ("assword", "assphrase", "asscode", "pass:", "pwd:"),
 ]
 SECRET_XML_RE = re.compile(r"<([A-Za-z][\w.-]{0,63})>([^<>\s]{4,200})</\1>")
 # `<wsse:Password Type="PasswordText">X</wsse:Password>`, `<Password><Value>X</Value>`
@@ -8375,8 +8506,12 @@ SECRET_PART_PATTERNS = [
     # A passphrase of words: `password=correct horse battery staple` (a config line)
     COLON_PASSPHRASE_RE := re.compile(r"(?im)(^[ \t>*-]*(?:(?:my|the|our|your|new|root|admin|wifi|vault)[ \t]+)?(?:[\w.-]{1,20}[ \t]+)?[\w.-]*pass(?:word|phrase)(?:[ \t]+(?:for|to|of|on)[ \t]+(?:the[ \t]+|my[ \t]+|our[ \t]+)?[\w.-]{1,30})?[*`]{0,3}(?::|[ \t]*=|[ \t]+is:?)[*`]{0,3}[ \t]*[`*]{0,3})((?:[a-z]{3,12}[ \t]+){2,9}[a-z]{3,12}(?:[ \t]+\d{1,4}){0,2}|(?:[A-Z][a-z]{2,11}){3,8}\d{0,4})()(?:[`*]{0,3}[ \t]*$|(?=[,;][ \t]))"),
     LINE_PASSPHRASE_RE := re.compile(r"(?im)(^[ \t]*[\w.-]*pass(?:word|phrase)=)((?:[a-z]{3,12}[ \t]+){2,7}[a-z]{3,12}(?:[ \t]+\d{1,4}){0,2})()[ \t]*$"),
+    # A passphrase of words in quotes, in prose: `use passphrase "blue anchor tiger 77"`
+    QUOTED_PASSPHRASE_RE := re.compile(r"((?i:\b(?:use|using|with|enter|type|try)[ \t]+(?:the[ \t]+|my[ \t]+|your[ \t]+)?pass(?:word|phrase|code)[ \t]+)[\"'`])((?:[a-z]{3,12}[ \t]+){2,9}[a-z]{3,12}(?:[ \t]+\d{1,4}){0,2})([\"'`])"),
+    # An AWS access key id under its own name, even one not 20 characters long
+    re.compile(r"((?i:\baws_?access_?key_?id|\baccess_?key_?id)[\"']?[ \t]*[=:][ \t]*[\"']?)((?:AKIA|ASIA)(?![A-Z0-9]*EXAMPLE)[A-Z0-9]{12,40})()(?![A-Za-z0-9])"),
     # Prose: "use password X to log in", "pass: X", "pwd: X"
-    re.compile(r"((?i:\b(?:use|using|with|enter|type)[ \t]+(?:the[ \t]+)?password[ \t]+|(?<![\w-])(?:pass|pwd)[ \t]*:[ \t]+)(?:\*{1,2}|_{1,2})?[\"'`]?)"
+    re.compile(r"((?i:\b(?:use|using|with|enter|type)[ \t]+(?:the[ \t]+)?pass(?:word|phrase|code)[ \t]+|(?<![\w-])(?:pass|pwd)[ \t]*:[ \t]+)(?:\*{1,2}|_{1,2})?[\"'`]?)"
                r"((?=[^\s\"'`]*\d)(?=[^\s\"'`]*[A-Za-z])[^\s\"'`]{6,64})([\"'`]?)(?=[.,;:!?)\]*_]{0,6}(?:\s|$))"),
 ]
 # A command's secret in quotes may hold spaces: `sshpass -p 'A B'`, `echo "A B" | sudo -S`.
@@ -11408,7 +11543,11 @@ class Redactor:
                 self.remember(value)  # masked here; elsewhere only if long and opaque
                 return m.group(1) + MASK + m.group(3)
             words = re.findall(r"[A-Z][a-z]+", value) if " " not in value.strip() else value.lower().split()
+            while len(words) > 3 and re.fullmatch(r"\d{1,4}", words[-1]) and len(value.split()) - len(words) < 2:
+                words = words[:-1]  # (a number or two at the end: `... tiger 77`)
             plain = all(re.fullmatch(r"[a-z]{3,12}", w.lower()) for w in words) and not (PROSE_WORDS | PASSWORD_MESSAGE_WORDS | STOP_WORDS) & {w.lower() for w in words}
+            if m.re is QUOTED_PASSPHRASE_RE and not (plain and (len(words) >= 4 or (len(words) >= 3 and ("passphrase" in m.group(1).lower() or len(value.split()) > len(words))))):
+                return m.group(0)  # (a sentence in quotes: `use password "you set earlier"`)
             if m.re is COLON_PASSPHRASE_RE and not (passphrase(value.split()) or (plain and (len(words) == 4 or (len(words) >= 3 and "passphrase" in m.group(1).lower())))):
                 return m.group(0)  # (four words count after the label alone: `password: correct horse battery staple`; three, or run together, after `passphrase`)
             if m.re in (INLINE_PASSPHRASE_RE, LINE_PASSPHRASE_RE) and PROSE_WORDS & set(value.split()):
@@ -12558,7 +12697,7 @@ def cmd_export(args, profiles):
         warn(f"{len(deep)} record(s) in this transcript are nested too deeply to read; the export marks where they were")
     cut = [r for r in records if not r.get("_from_gap") and not r.get("_too_deep") and (r.get("kind") not in ("other",) if r.get("type") == "corrupt" else r.get("_was_cut") or as_str(r.get("uuid")).startswith("damaged"))]
     if cut and args.readable:
-        warn(f"{len(cut)} record(s) in this transcript are damaged (cut off mid-write); the export marks those it couldn't show in full, and records written right after one may be missing too" + ("; damaged tool calls and results aren't marked with --tools none" if args.tools == "none" else ""))
+        warn(f"{len(cut)} record(s) in this transcript are damaged (cut off mid-write or garbled); the export marks those it couldn't show in full, and records written right after one may be missing too" + ("; damaged tool calls and results aren't marked with --tools none" if args.tools == "none" else ""))
     args.compact_cut = args.since_compact and next((_cut_short(records, i) for i in range(len(records) - 1, -1, -1) if _is_boundary(records[i])), False)
     args.has_summary = any(_opens_compacted(r) for r in chain)
     args.launch_tasks = launch_tasks(records) if args.since_compact else {}
@@ -12778,7 +12917,7 @@ def cmd_export(args, profiles):
             warn("the export is inside a git work tree; take care not to commit it (it may hold secrets)")
     damaged_subs = getattr(args, "damaged_subs", {})
     if damaged_subs:
-        warn(f"{sum(damaged_subs.values())} record(s) in {len(damaged_subs)} subagent transcript(s) are damaged (cut off mid-write); the export marks them")
+        warn(f"{sum(damaged_subs.values())} record(s) in {len(damaged_subs)} subagent transcript(s) are damaged (cut off mid-write or garbled); the export marks them")
     lost_subs = getattr(args, "lost_subs", {})
     if lost_subs:
         warn(f"records were lost whole from {len(lost_subs)} subagent transcript(s) in {sum(lost_subs.values())} place(s); the export marks them, and rebuilds what it can from the copies sent to the model")
