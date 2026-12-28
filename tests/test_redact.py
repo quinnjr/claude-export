@@ -310,3 +310,17 @@ class Round111Secrets(unittest.TestCase):
             self.assertNotIn("POIUY-TR", out)
         for text in ["see ticket PROJ-12…", "release v1.2-rc…", "the passphrase is still being changed, sorry", "password: keep it safe, okay"]:
             self.assertEqual(masked(text), text)
+
+
+class Round120Secrets(unittest.TestCase):
+    def test_short_password_under_auth_and_made_up_env_secret(self):
+        for text, value in (('{"host": "cache", "auth": "Zq8!mN2#vB7x"}', "Zq8!mN2#vB7x"), ("JWT_SECRET=my-super-secret-jwt-key-2024", "my-super-secret-jwt-key-2024")):
+            self.assertNotIn(value, masked(text))
+        for text in ('"auth": "Bearer"', '"auth": "oauth2"', "secret: my-k8s-secret-name", "SECRET_NAME=my-app-secret-name"):
+            self.assertEqual(masked(text), text)
+
+    def test_password_from_a_config_line_masked_where_it_is_repeated(self):
+        r = ce.Redactor(True)
+        first = r.text("config:\npassword = hunter2horse\n")
+        self.assertNotIn("hunter2horse", first)
+        self.assertNotIn("hunter2horse", r.echo(r.text("Done: I see hunter2horse is now set.")))

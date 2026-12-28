@@ -1214,7 +1214,11 @@ def recovered_record(part: str, base: dict) -> dict | None:
     # (an origin cut off: who sent it is unknown, whatever else is read)
     cut_origin = '"origin":{' in tail and not isinstance(origin, dict)
     known = not cut_origin and (isinstance(origin, dict) or '"userType"' in tail or rec.get("isMeta") or rec.get("isCompactSummary"))
-    return rec if known or results else None
+    # (or the output of a command run locally, `!ls`, `/model`: Claude Code's
+    # own tags, written by it whoever ran the command)
+    first = content if isinstance(content, str) else next((as_str(b.get("text")) for b in content if isinstance(b, dict) and b.get("type") == "text"), "")
+    local = not cut_origin and bool(re.match(r"\s*<(bash-stdout|bash-stderr|local-command-stdout|local-command-stderr)>", first))
+    return rec if known or results or local else None
 
 
 def cut_json_string(raw: str) -> str | None:
@@ -4244,6 +4248,17 @@ BRACKET_HARNESS_STARTS = (
 )
 
 
+def _local_record(r: dict) -> bool:
+    """Whether a record is of a command run locally between turns (its
+    caveat, `/model`, its output, `!ls` and its output): not sent with a
+    prompt of its own."""
+    if r.get("type") != "user" or only_results(r):
+        return False
+    content = (r.get("message") or {}).get("content") if isinstance(r.get("message"), dict) else None
+    text = content if isinstance(content, str) else next((as_str(b.get("text")) for b in content if isinstance(b, dict) and b.get("type") == "text"), "") if isinstance(content, list) else ""
+    return (bool(r.get("isMeta")) and text.lstrip().startswith("Caveat:")) or bool(HARNESS_TAG_HEAD_RE.match(text))
+
+
 def slash_prompt(key) -> bool:
     """Whether a text is a slash command the user typed."""
     return key[0] == "user" and key[1].lstrip().startswith(("<command-name>", "<command-message>"))
@@ -4694,14 +4709,18 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
             continue
         # (or a record between, such as the last turn's duration, has)
         k = n
-        while k > 0 and n - k < 20 and records[k].get("parentUuid") in known and records[k - 1].get("type") not in ("user", "assistant", "corrupt"):
+        # (or a local command run before the prompt, `/model`, `!ls`: never sent)
+        while k > 0 and n - k < 20 and records[k].get("parentUuid") in known and (records[k - 1].get("type") not in ("user", "assistant", "corrupt") or _local_record(records[k - 1])):
             k -= 1
         if not records[k].get("parentUuid") or records[k]["parentUuid"] in known:
             continue
         mine = {k for k in _message_keys("user", (r.get("message") or {}).get("content")) if plain_prompt(k)}
         m = n
-        if not mine and all(x[1].startswith("[Request interrupted") for x in _message_keys("user", (r.get("message") or {}).get("content")) or [("", "")]) and n + 1 < len(records) and records[n + 1].get("parentUuid") == r.get("uuid") and records[n + 1].get("type") == "user":
-            m = n + 1  # (an interruption, then the prompt typed after it: copied together)
+        nxt = n + 1  # (past local commands run between them: never sent)
+        while nxt + 1 < len(records) and _local_record(records[nxt]) and records[nxt].get("parentUuid") == records[nxt - 1].get("uuid") and nxt - n < 20:
+            nxt += 1
+        if not mine and all(x[1].startswith("[Request interrupted") for x in _message_keys("user", (r.get("message") or {}).get("content")) or [("", "")]) and nxt < len(records) and records[nxt].get("parentUuid") == records[nxt - 1].get("uuid") and records[nxt].get("type") == "user":
+            m = nxt  # (an interruption, then the prompt typed after it: copied together)
             mine = {k for k in _message_keys("user", (records[m].get("message") or {}).get("content")) if plain_prompt(k)}
         answered_at = next((x["_line"] for x in records[m + 1 :] if x.get("type") in ("user", "assistant", "corrupt") and isinstance(x.get("_line"), int)), 1 << 62)
         at = next((k for k, (role, blocks) in enumerate(copies) if mine and role == "user" and mine & _message_keys(role, blocks) and r.get("_line", -1) < copy_lines.get(id(blocks), -1) < answered_at), None)
@@ -4723,8 +4742,11 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
             continue  # (the first prompt after a compaction's summary: no reply comes between them)
         prev = records[k - 1] if k > 0 else {}
         replied = prev.get("type") == "assistant" or (prev.get("type") == "corrupt" and prev.get("kind") in (None, "", "assistant"))
-        if order.get("prompt_first") is False or (
-            (order.get("prompt_first") is None or replied or (at > 0 and unheld(at - 1))) and before is not None and before[0] == "assistant"
+        # (whatever order the file mostly writes them in: a reply's copy
+        # written before the prompt's own reply was recorded is the last
+        # turn's)
+        if (
+            (order.get("prompt_first") is not True or replied or (at > 0 and unheld(at - 1))) and before is not None and before[0] == "assistant"
             and any(isinstance(b, dict) and b.get("type") == "text" for b in before[1]) and not any(isinstance(b, dict) and b.get("type") == "tool_use" for b in before[1])
         ):
             # (this file copies a reply before the next prompt, or the
@@ -6974,6 +6996,13 @@ def build_turns(chain: list[dict], opts, subagent: bool = False) -> list[Turn]:
                 agent_report("Message from the coordinator", text.removeprefix(COORDINATOR_PREFIX), ts)
                 add("system", rest.strip(), ts)
                 continue
+            if kind == "user" and not rec.get("_from_gap") and (local := re.match(r"\s*<(bash-stdout|bash-stderr|local-command-stdout|local-command-stderr)>", text)) and f"</{local.group(1)}>" not in text:
+                # (a command's output, run locally, cut in its text: what can be read of it)
+                out = ANSI_RE.sub("", html.unescape(text[local.end():]) if local.group(1).startswith("bash") else text[local.end():]).rstrip()
+                out = re.sub(r"<(?:/[\w-]*)?$", "", out).rstrip()  # (its closing tag cut in the middle)
+                if out.strip():
+                    add("user", fence(out + "…", "text") + rest, ts)
+                    continue
             if kind == "user" and (
                 rec.get("harness") or (not text.strip() and not rec.get("_attached")) or text.lstrip().startswith((*HARNESS_TAG_STARTS, *META_NOTICE_PREFIXES, *DAMAGED_HARNESS_PREFIXES))
             ):
@@ -9241,6 +9270,8 @@ def should_mask(kind: str | None, name: str, value: str, style: str) -> bool:
     if kind == "password" and hyphen_passphrase(value):
         return True
     parts = value.split("-")
+    if kind == "secret" and style == "env" and re.fullmatch(r"[A-Z][A-Z0-9_]*_SECRET", name.rsplit(".", 1)[-1]) and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+){3,}", value) and re.search(r"\d", value) and not looks_fake(value):
+        return True  # a made-up secret in an env file (`JWT_SECRET=my-super-secret-jwt-key-2024`), not a resource's name
     if kind != "password" and re.fullmatch(r"[a-z][a-z0-9]{0,11}(?:-[a-z0-9]{1,12}){1,8}", value) and NAME_PART_WORDS & set(parts) and all(
         re.fullmatch(r"[a-z]{2,12}|[a-z]{0,3}\d[a-z0-9]{0,3}", w) for w in parts
     ):
@@ -9320,8 +9351,10 @@ def should_mask(kind: str | None, name: str, value: str, style: str) -> bool:
             return False  # a shell command or pattern held in a string
         if len(words) == 2 and not re.search(r"\d", value):
             return False  # a two-word phrase ("Buy now"), not a passphrase
-    if leaf.lower() == "auth" and len(value) < 20:
-        return False  # bare "auth" holds credentials only as long base64
+    if leaf.lower() == "auth" and len(value) < 20 and not (
+        len(value) >= 8 and all(re.search(c, value) for c in (r"\d", "[a-z]", "[A-Z]", r"[^A-Za-z0-9\s]")) and not looks_fake(value)
+    ):
+        return False  # bare "auth" holds credentials only as long base64, or a password mixing every kind of character
     if re.fullmatch(r"[A-Za-z_]\w*(?:(?:\.|::)[A-Za-z_]\w*)+;?", value) and secret_kind(re.split(r"\.|::", value.rstrip(";"))[-1]):
         return False  # a reference to another credential field (user1.password)
     if re.fullmatch(r"[A-Za-z_]\w*(?:(?:\.|::)[A-Za-z_]\w*)+;?", value) and not (kind == "password" and ident_digits(value)) and not any(
@@ -12008,7 +12041,7 @@ class Redactor:
                 # A bare identifier in code (`password = b64dec'`) may be a
                 # name misjudged: mask it here, never across the export.
                 bare = style in ("spaced", "colon") and re.fullmatch(r"[A-Za-z_]\w*", value) and not (
-                    kind == "password" and ident_digits(value) and re.search(r"[A-Z]", value)
+                    kind == "password" and ident_digits(value) and (re.search(r"[A-Z]", value) or re.fullmatch(r"[a-z]{3,}\d+[a-z]{3,}", value))
                 )  # (a password in a config file, `password = Tr0ub4dor3x`, still spreads)
                 if kind == "password" and "phrase" in name.lower() and len(value) >= 16 and re.fullmatch(r"(?:[A-Z][a-z]{2,11}){3,8}\d{0,4}", value):
                     # (a passphrase run together after its label: masked everywhere, cut too)
