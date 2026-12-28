@@ -1541,10 +1541,13 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
                 if written.get(d["uuid"]) == digest:
                     continue  # (a record written again, word for word)
                 first = first_at.get(d["uuid"])
-                if first is not None and first.get("type") == d.get("type") and first.get("parentUuid") == d.get("parentUuid"):
+                # (or written again with its link lost, null or missing:
+                # still the same record, linked as first written)
+                unlinked = d.get("parentUuid") is None and isinstance(first.get("parentUuid"), str) if first is not None else False
+                if first is not None and first.get("type") == d.get("type") and (first.get("parentUuid") == d.get("parentUuid") or unlinked):
                     # (the same record written again, changed: it stays where
                     # it was first written, holding what either copy holds)
-                    keep_line, kept = first["_line"], first.get("message")
+                    keep_line, kept, kept_parent = first["_line"], first.get("message"), first.get("parentUuid")
                     later = d.get("message")
                     if isinstance(later, dict):
                         tidy_message(later)
@@ -1552,6 +1555,7 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
                     first.update(d)
                     first["message"] = merged_message(kept, later)
                     first["_line"] = keep_line
+                    first["parentUuid"] = kept_parent
                     written[d["uuid"]] = digest
                     continue
                 if first is not None:
@@ -1562,6 +1566,12 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
                     renamed[d["uuid"]] = f"{d['uuid']}#again-{number}"
                     d["uuid"] = renamed[d["uuid"]]
                 written.setdefault(d["uuid"], digest)
+            if isinstance(d, dict) and isinstance(d.get("uuid"), str) and records:
+                if d.get("type") is None and isinstance(d.get("message"), dict) and d["message"].get("role") in ("user", "assistant"):
+                    d["type"] = d["message"]["role"]  # (its type's key garbled: its message says whose it is)
+                if d.get("type") in ("user", "assistant") and "parentUuid" not in d and "logicalParentUuid" not in d:
+                    d["parentUuid"] = "damaged"  # (Claude Code always writes the link: its key was garbled)
+                    d["_link_lost"] = True
             if isinstance(d, dict):
                 msg = d.get("message")
                 if msg is not None and not isinstance(msg, dict):
@@ -5711,7 +5721,7 @@ def other_live_branch(records: list[dict], chain: list[dict]) -> bool:
 def _empty_root(r: dict, records: list[dict]) -> bool:
     """A message that starts no conversation and holds nothing to show, after
     messages that do: it is not where the session ended."""
-    if r.get("parentUuid") is not None:
+    if r.get("parentUuid") is not None and not r.get("_link_lost"):
         return False
     at = next((n for n, x in enumerate(records) if x is r), 0)
     if not any(_is_main_message(x) for x in records[:at]):
@@ -5719,7 +5729,7 @@ def _empty_root(r: dict, records: list[dict]) -> bool:
     # (a message linked to nothing after others: a stray line, not a new
     # start, unless it is a prompt sent as one; a rewind to the first prompt
     # writes `"parentUuid":null` and sends it, so its copy follows)
-    if "parentUuid" not in r or r.get("type") != "user" or r.get("isMeta"):
+    if "parentUuid" not in r or r.get("_link_lost") or r.get("type") != "user" or r.get("isMeta"):
         return True
     message = r.get("message")
     content = message.get("content") if isinstance(message, dict) else None
@@ -5760,7 +5770,7 @@ def _stray_end(r: dict, records: list[dict]) -> bool:
             and any(k[0] == "user" and k[1].startswith(text[:-2] or text) for k in _message_keys("user", x["message"].get("content")))
             for x in records[at + 1 :]
         ))
-    if r.get("parentUuid") is not None:
+    if r.get("parentUuid") is not None and not r.get("_link_lost"):
         return False
     if _is_main_message(r):
         return _empty_root(r, records)
@@ -5784,7 +5794,7 @@ def active_chain(records: list[dict], since_compact: bool) -> list[dict]:
         (
             r
             for r in reversed(records)
-            if not (r.get("parentUuid") is None and _stray_end(r, records)) and (_is_main_message(r)
+            if not ((r.get("parentUuid") is None or r.get("_link_lost")) and _stray_end(r, records)) and (_is_main_message(r)
             or (
                 r.get("type") == "attachment"
                 and not r.get("isSidechain")
@@ -12497,7 +12507,7 @@ def cmd_export(args, profiles):
     in_chain = {id(r) for r in chain}
     stray = [
         r for r in records
-        if id(r) not in in_chain and r.get("parentUuid") is None and not r.get("isSidechain") and (
+        if id(r) not in in_chain and (r.get("parentUuid") is None or r.get("_link_lost")) and not r.get("isSidechain") and (
             r.get("type") in ("user", "assistant", "corrupt")
             or (r.get("type") == "attachment" and isinstance(r.get("attachment"), dict) and r["attachment"].get("type") == "queued_command")
             or (r.get("type") == "system" and (r.get("subtype") == "local_command" or state_notice(r)))
@@ -12505,6 +12515,11 @@ def cmd_export(args, profiles):
     ]
     if stray and args.readable:
         warn(f"{len(stray)} record(s) linked to no earlier message were left out: they look like stray lines, not part of the conversation")
+    head = next((r for r in chain if r.get("type") in ("user", "assistant")), None)
+    if head is not None and head.get("parentUuid") is None and not head.get("isSidechain") and args.readable:
+        before = [r for r in records[: next((n for n, x in enumerate(records) if x is head), 0)] if _is_main_message(r) and id(r) not in in_chain]
+        if before and not any(_is_boundary(r) for r in chain):
+            warn(f"{len(before)} message(s) before where the conversation starts again were left out: a message there is linked to nothing (a rewind to the start, or a damaged link)")
     deep = [r for r in records if r.get("_too_deep")]
     if deep and args.readable:
         warn(f"{len(deep)} record(s) in this transcript are nested too deeply to read; the export marks where they were")

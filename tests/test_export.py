@@ -3139,3 +3139,46 @@ class Round118(Base):
         out, err, code = self.run_tool(s.write(self.dir / "rem"))
         self.assertEqual(code, 0, err)
         self.assertTrue(ordered(out, ["PASTEDREM my note", "RPLREM ok"]), out)
+
+
+class Round119(Base):
+    """Round 119's findings."""
+
+    def three_turns(self):
+        s = Session()
+        s.prompt("FIRST prompt here")
+        r = s.reply("REPLY one text")
+        s.prompt("SECOND prompt here")
+        s.copy("assistant", r)
+        r = s.reply("REPLY two text")
+        s.prompt("THIRD prompt here")
+        s.copy("assistant", r)
+        s.reply("REPLY three text")
+        return s
+
+    def test_unlinked_or_garbled_copy_of_a_record_keeps_what_came_before(self):
+        s = self.three_turns()
+        lines = s.jsonl()
+        i = next(n for n, x in enumerate(lines) if '"uuid"' in x and "SECOND" in x)
+        null = json.loads(lines[i])
+        null["parentUuid"] = None
+        nokey = json.loads(lines[i])
+        del nokey["parentUuid"]
+        for name, damaged in (
+            ("dupnull", [*lines[: i + 1], json.dumps(null), *lines[i + 1 :]]),
+            ("dupnokey", [*lines[: i + 1], json.dumps(nokey), *lines[i + 1 :]]),
+            ("keygarble", [x.replace('"parentUuid"', '"parentUuidx"', 1) if n == i else x for n, x in enumerate(lines)]),
+            ("typegarble", [x.replace('"type":"user"', '"typex":"user"', 1) if n == i else x for n, x in enumerate(lines)]),
+        ):
+            out, err, code = self.run_tool(s.write(self.dir / name, damaged))
+            self.assertEqual(code, 0, err)
+            self.assertTrue(ordered(out, ["FIRST prompt", "REPLY one", "SECOND prompt", "REPLY two", "THIRD prompt", "REPLY three"]), (name, out))
+
+    def test_restart_at_an_unlinked_message_says_what_it_left_out(self):
+        s = self.three_turns()
+        lines = s.jsonl()
+        i = next(n for n, x in enumerate(lines) if '"uuid"' in x and "SECOND" in x)
+        lines[i] = re.sub(r'"parentUuid":"[^"]*"', '"parentUuid":null', lines[i], count=1)
+        out, err, code = self.run_tool(s.write(self.dir / "restart", lines))
+        self.assertEqual(code, 0, err)
+        self.assertIn("were left out", err)
