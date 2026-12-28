@@ -216,6 +216,18 @@ OWN_MARKS = (NOTE_MARK, "\U000f4d53", "\U000f4b21")
 NOTE_MARK_RE = re.compile("|".join(r"\\u" + json.dumps(m)[3:7] + r"\\u" + json.dumps(m)[9:13] + "|" + m for m in OWN_MARKS), re.I)
 
 
+def too_deep(line: str) -> bool:
+    """A whole record that can't be read only because it is nested too
+    deeply, not one cut off mid-write."""
+    try:
+        json.loads(line.rstrip("\r\n"))
+    except RecursionError:
+        return True
+    except ValueError:
+        return False
+    return False
+
+
 def _loads(line: str):
     try:
         if any(m in line for m in OWN_MARKS) or "\\udb" in line or "\\uDB" in line:
@@ -1295,6 +1307,7 @@ def damaged_records(line: str, number: int) -> list[dict]:
                 "type": "corrupt",
                 "kind": kind,
                 "text": text,
+                **({"_too_deep": True} if too_deep(part) else {}),
                 "synthetic": kind == "assistant" and by_claude_code(part),
                 "raw": re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t"}.get(m.group(1), m.group(1)), part),
                 # (a prompt stored as one string, with its closing quote)
@@ -1684,6 +1697,9 @@ def unwrapped(text: str) -> list[tuple[str, bool]]:
     return found
 
 
+KEY_LEN = 1 << 24  # (a text is told apart by all of it: two long replies can begin alike)
+
+
 def _block_key(role: str, b) -> tuple | None:
     if not isinstance(b, dict):
         return None
@@ -1692,9 +1708,9 @@ def _block_key(role: str, b) -> tuple | None:
     if b.get("type") == "tool_result" and isinstance(b.get("tool_use_id"), str):
         return ("result", b["tool_use_id"])
     if b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip():
-        return (role, b["text"].strip()[:4000])
+        return (role, b["text"].strip()[:KEY_LEN])
     if b.get("type") == "thinking" and isinstance(b.get("thinking"), str) and b["thinking"].strip():
-        return ("thinking", b["thinking"].strip()[:4000])
+        return ("thinking", b["thinking"].strip()[:KEY_LEN])
     return None
 
 
@@ -1709,7 +1725,14 @@ def copy_attachments(copies, text: str, blocks=None) -> dict:
         at = next((n for n, b in enumerate(found) if isinstance(b, dict) and b.get("type") == "text" and as_str(b.get("text")).strip() == want), None)
         if at is None:
             continue
-        notes = [(n, note) for n, b in enumerate(found) if (note := attachment_note(b))]
+        if want.startswith("[Request interrupted"):
+            return {}  # (an interruption's mark: what follows it is the next prompt's)
+        # (only those beside this text, between the texts around it: a
+        # merged copy holds several messages)
+        texts = [n for n, b in enumerate(found) if isinstance(b, dict) and b.get("type") == "text" and as_str(b.get("text")).strip()]
+        lo_ = max((n for n in texts if n < at), default=-1)
+        hi_ = min((n for n in texts if n > at), default=len(found))
+        notes = [(n, note) for n, b in enumerate(found) if lo_ < n < hi_ and (note := attachment_note(b))]
         return {"_attached": [note for _, note in notes], "_attached_first": bool(notes) and notes[0][0] < at} if notes else {}
     return {}
 
@@ -1734,12 +1757,12 @@ def _queued_keys(r: dict) -> set:
     """The key of a prompt typed while Claude worked (held as an attachment)."""
     att = r.get("attachment") if isinstance(r.get("attachment"), dict) else {}
     text = as_str(att.get("prompt")).strip() if att.get("type") == "queued_command" else ""
-    return {("user", text[:4000])} if text else set()
+    return {("user", text[:KEY_LEN])} if text else set()
 
 
 def _inner_keys(keys: set) -> set:
     """The messages inside the wrapped texts of a copy."""
-    return {("user", t.strip()[:4000]) for k in keys if k[0] in ("user", "system") for t, _ in unwrapped(k[1])}
+    return {("user", t.strip()[:KEY_LEN]) for k in keys if k[0] in ("user", "system") for t, _ in unwrapped(k[1])}
 
 
 def _file_side(records: list[dict]) -> bool:
@@ -2010,9 +2033,9 @@ def fill_gaps(records: list[dict], copies: list[tuple[str, list]], start_ok: boo
         held.update(_message_keys(as_str(msg.get("role")) or as_str(r.get("type")), msg.get("content")))
         att = r.get("attachment") if isinstance(r.get("attachment"), dict) else {}
         if att.get("type") == "queued_command" and as_str(att.get("prompt")).strip():
-            held[("user", as_str(att["prompt"]).strip()[:4000])] += 1
+            held[("user", as_str(att["prompt"]).strip()[:KEY_LEN])] += 1
         if r.get("type") == "system" and r.get("subtype") == "local_command" and as_str(r.get("content")).strip():
-            held[("user", as_str(r["content"]).strip()[:4000])] += 1
+            held[("user", as_str(r["content"]).strip()[:KEY_LEN])] += 1
         if r.get("type") == "corrupt":
             held.update({("call", c) for c in re.findall(r'"tool_use","id":"([\w-]{1,80})"', as_str(r.get("raw")))})
             held.update({("result", c) for c in re.findall(r'"tool_use_id":"([\w-]{1,80})"', as_str(r.get("raw")))})
@@ -2023,13 +2046,13 @@ def fill_gaps(records: list[dict], copies: list[tuple[str, list]], start_ok: boo
             text = as_str(r.get("text")).strip()
             if r.get("kind") in ("user", "assistant") and text:
                 if r.get("complete"):
-                    held[(r["kind"], text[:4000])] += 1
+                    held[(r["kind"], text[:KEY_LEN])] += 1
                 else:
                     prefixes.append((r["kind"], text[:-2]))
 
     def keys(role: str, blocks) -> set:
         found = _message_keys(role, blocks)
-        return found | {("user", t.strip()[:4000]) for k in found if k[0] == "user" for t, _ in unwrapped(k[1])}
+        return found | {("user", t.strip()[:KEY_LEN]) for k in found if k[0] == "user" for t, _ in unwrapped(k[1])}
 
     def is_held(key) -> bool:
         if key[0] in ("call", "result"):
@@ -2067,7 +2090,7 @@ def fill_gaps(records: list[dict], copies: list[tuple[str, list]], start_ok: boo
                     # (or the first prompt after a compaction that kept nothing)
                     or ((plain_prompt(key) or slash_prompt(key)) and any(x.get("type") == "text" and SUMMARY_START_RE.match(as_str(x.get("text")).strip()) for x in blocks[:n]))
                     # (or sent while Claude worked)
-                    or any(typed and ("user", t.strip()[:4000]) not in held for t, typed in unwrapped(as_str(b.get("text"))))
+                    or any(typed and ("user", t.strip()[:KEY_LEN]) not in held for t, typed in unwrapped(as_str(b.get("text"))))
                 )
             ):
                 tail_lost = True
@@ -2115,7 +2138,7 @@ def _fill_call_text(out: list[dict], copies: list[tuple[str, list]]) -> None:
         if r.get("type") == "assistant" and isinstance(r.get("message"), dict):
             said |= _message_keys("assistant", r["message"].get("content"))
         elif r.get("type") == "corrupt" and as_str(r.get("text")).strip():
-            said.add(("assistant", as_str(r.get("text")).strip()[:4000]))
+            said.add(("assistant", as_str(r.get("text")).strip()[:KEY_LEN]))
     call_copy = {}
     for role, blocks in copies:
         if role == "assistant":
@@ -2133,9 +2156,9 @@ def _fill_call_text(out: list[dict], copies: list[tuple[str, list]]) -> None:
             continue
         blocks, n = call_copy[ids[0]]
         texts = [as_str(b.get("text")).strip() for b in blocks[:n] if isinstance(b, dict) and b.get("type") == "text" and not b.get("_partial")]
-        if len(texts) == 1 and texts[0] and ("assistant", texts[0][:4000]) not in said:
+        if len(texts) == 1 and texts[0] and ("assistant", texts[0][:KEY_LEN]) not in said:
             r.update(text=texts[0], complete=True, kind="assistant", _from_copy=True)  # (the rest, from its copy)
-            said.add(("assistant", texts[0][:4000]))
+            said.add(("assistant", texts[0][:KEY_LEN]))
 
 
 def cut_batch_results(out: list[dict], i: int, copied) -> list[str]:
@@ -2217,7 +2240,7 @@ def _cut_prompt_from_next_copy(records: list[dict], copies: list, copy_lines: di
     held = {
         k for r in records if r.get("type") in ("user", "assistant") and isinstance(r.get("message"), dict)
         for k in _message_keys(as_str(r["message"].get("role")) or r["type"], r["message"].get("content"))
-    } | {(r.get("kind"), as_str(r.get("text")).strip()[:4000]) for r in records if r.get("type") == "corrupt" and as_str(r.get("text")).strip()}
+    } | {(r.get("kind"), as_str(r.get("text")).strip()[:KEY_LEN]) for r in records if r.get("type") == "corrupt" and as_str(r.get("text")).strip()}
     by_line: dict = {}
     for role, blocks in copies:
         by_line.setdefault(copy_lines.get(id(blocks), -1), []).append((role, blocks))
@@ -2238,10 +2261,10 @@ def _cut_prompt_from_next_copy(records: list[dict], copies: list, copy_lines: di
         here = by_line.get(r["_line"] + 1, [])
         if len(here) != 1 or here[0][0] != "user" or not all(isinstance(b, dict) and b.get("type") == "text" for b in here[0][1]):
             continue
-        asked = [t for b in here[0][1] if (t := as_str(b.get("text")).strip()) and plain_prompt(("user", t[:4000]))]
-        if len(asked) == 1 and ("user", asked[0][:4000]) not in held:
+        asked = [t for b in here[0][1] if (t := as_str(b.get("text")).strip()) and plain_prompt(("user", t[:KEY_LEN]))]
+        if len(asked) == 1 and ("user", asked[0][:KEY_LEN]) not in held:
             r.update(text=asked[0], kind="user", complete=True, _from_copy=True)
-            held.add(("user", asked[0][:4000]))
+            held.add(("user", asked[0][:KEY_LEN]))
 
 
 def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_ok: bool = False, only: int | None = None, copy_lines: dict | None = None) -> list[dict]:
@@ -2267,7 +2290,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
             pos.setdefault(key, []).append(k)
             if key[0] == "user":
                 for t, _ in unwrapped(key[1]):
-                    pos.setdefault(("user", t.strip()[:4000]), []).append(k)
+                    pos.setdefault(("user", t.strip()[:KEY_LEN]), []).append(k)
     whole_texts = {
         k for r in records if r.get("type") in ("user", "assistant") and isinstance(r.get("message"), dict)
         for k in _message_keys(as_str(r["message"].get("role")) or r["type"], r["message"].get("content")) if k[0] in ("user", "assistant")
@@ -2282,9 +2305,9 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
         keys_of[id(r)] = _message_keys(as_str(msg.get("role")) or as_str(r.get("type")), msg.get("content"))
         att = r.get("attachment") if isinstance(r.get("attachment"), dict) else {}
         if att.get("type") == "queued_command" and as_str(att.get("prompt")).strip():
-            keys_of[id(r)].add(("user", as_str(att["prompt"]).strip()[:4000]))
+            keys_of[id(r)].add(("user", as_str(att["prompt"]).strip()[:KEY_LEN]))
         if r.get("type") == "system" and r.get("subtype") == "local_command" and as_str(r.get("content")).strip():
-            keys_of[id(r)].add(("user", as_str(r["content"]).strip()[:4000]))  # (a slash command and its output, sent as user text)
+            keys_of[id(r)].add(("user", as_str(r["content"]).strip()[:KEY_LEN]))  # (a slash command and its output, sent as user text)
         if r.get("type") == "corrupt":
             keys_of[id(r)] |= {("call", c) for c in re.findall(r'"tool_use","id":"([\w-]{1,80})"', as_str(r.get("raw")))}
             keys_of[id(r)] |= {("result", c) for c in re.findall(r'"tool_use_id":"([\w-]{1,80})"', as_str(r.get("raw")))}
@@ -2293,7 +2316,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
             text = as_str(r.get("text"))
             if r.get("kind") in ("user", "assistant") and text.strip():
                 if r.get("complete"):
-                    keys_of[id(r)].add((r["kind"], text.strip()[:4000]))
+                    keys_of[id(r)].add((r["kind"], text.strip()[:KEY_LEN]))
                 elif len(text.rstrip()) > 40:
                     # cut off: the copy that starts the same way is this message
                     start = text.rstrip()[:-2]
@@ -2313,13 +2336,13 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                         r.update(text=text, complete=True, _from_copy=True)
                         if r["kind"] == "user" and not r.get("_attached"):
                             r.update(copy_attachments(copies, text))
-                        keys_of[id(r)].add((r["kind"], text[:4000]))
+                        keys_of[id(r)].add((r["kind"], text[:KEY_LEN]))
         present |= keys_of[id(r)]
         att = r.get("attachment") if isinstance(r.get("attachment"), dict) else {}
         for k in [k for k in keys_of[id(r)] if k[0] == "user"] + [("user", as_str(att.get("prompt")))]:
-            present |= {("user", t.strip()[:4000]) for t, _ in unwrapped(k[1])}
+            present |= {("user", t.strip()[:KEY_LEN]) for t, _ in unwrapped(k[1])}
             if k[1].strip():
-                present.add(("user", k[1].strip()[:4000]))
+                present.add(("user", k[1].strip()[:KEY_LEN]))
     # How many more times each text was sent than the file holds it.
     held: dict = {}
     text_at: dict = {}  # (where the file holds each text)
@@ -2338,19 +2361,19 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
             if k[0] == "user":
                 text_at.setdefault(k, []).append(n)
                 for t, _ in unwrapped(k[1]):  # (counted as the copies are: wrapped and unwrapped)
-                    u = ("user", t.strip()[:4000])
+                    u = ("user", t.strip()[:KEY_LEN])
                     if u != k:
                         held[u] = held.get(u, 0) + 1
     # (a text the harness wraps, a notification, is sent again in the
     # copies when delivered mid-turn, which the file logs elsewhere: its
     # count says nothing)
     wrapped_keys = {
-        ("user", t.strip()[:4000])
+        ("user", t.strip()[:KEY_LEN])
         for role, blocks in copies if role == "user"
         for b in blocks if isinstance(b, dict) and b.get("type") == "text"
         for t, typed in unwrapped(as_str(b.get("text"))) if not typed
     } | {
-        ("user", as_str(b.get("text")).strip()[:4000])
+        ("user", as_str(b.get("text")).strip()[:KEY_LEN])
         for role, blocks in copies if role == "user"
         for b in blocks if isinstance(b, dict) and b.get("type") == "text" and as_str(b.get("text")).lstrip().startswith(("<", "[SYSTEM"))
         and not as_str(b.get("text")).lstrip().startswith(("<bash-", "<local-command"))  # (a `!` command's output is counted)
@@ -2645,7 +2668,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
         return None
 
     own_summaries = {x[1] for r in records if r.get("isCompactSummary") and isinstance(r.get("message"), dict) for x in _message_keys("user", r["message"].get("content"))} | {
-        as_str(r.get("text")).strip()[:4000] for r in records if r.get("isCompactSummary") and r.get("type") == "corrupt" and r.get("complete")
+        as_str(r.get("text")).strip()[:KEY_LEN] for r in records if r.get("isCompactSummary") and r.get("type") == "corrupt" and r.get("complete")
     }
     # (worked out once for every gap: each record's calls' and results'
     # copies, and each copy's calls and results)
@@ -2747,7 +2770,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
         unsent = next((n for n in range(i, len(records)) if main(records[n]) and any(k[0] in ("call", "result") and k not in pos for k in keys_of[id(records[n])])), len(records))
         if lo is None and hi is not None and orphan.get("type") == "assistant" and main(orphan) and _tool_blocks(orphan, "tool_use", "id") and (
             _tool_blocks(orphan, "tool_use", "id")[0] in {b.get("id") for b in copies[hi][1] if isinstance(b, dict) and b.get("type") == "tool_use"}
-        ) and any(isinstance(b, dict) and b.get("type") == "text" and ("assistant", as_str(b.get("text")).strip()[:4000]) not in present for b in copies[hi][1]):
+        ) and any(isinstance(b, dict) and b.get("type") == "text" and ("assistant", as_str(b.get("text")).strip()[:KEY_LEN]) not in present for b in copies[hi][1]):
             lo = hi - 1  # (lost inside the call's own message, no copy before it held: the gap lies in its copy)
         if orphan.get("_lost_end") and lo is None and hi is None and isinstance(orphan.get("_lost_from"), int):
             lo = orphan["_lost_from"]  # (no copy holds a message the file holds: from where the copies were written after its last record)
@@ -2912,7 +2935,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                         spare[key] -= 1  # (unless counted already as the file's)
                 if mine.get("type") == "text":
                     text = as_str(mine.get("text"))
-                    present |= {("user", t.strip()[:4000]) for t, _ in unwrapped(text)}
+                    present |= {("user", t.strip()[:KEY_LEN]) for t, _ in unwrapped(text)}
                     text = inner or text
                     pinned = beside or only_after  # (the only copy between its neighbours, or the part before the orphan's)
                     if not damaged.get("complete") and (partial or pinned):
@@ -2946,7 +2969,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                 used.add(id(b))
                 own = _block_key(crole, b)
                 present.add(own)
-                present |= {("user", t.strip()[:4000]) for t, _ in unwrapped(as_str(b.get("text")))}
+                present |= {("user", t.strip()[:KEY_LEN]) for t, _ in unwrapped(as_str(b.get("text")))}
                 if spare.get(own, 0) > 0:
                     spare[own] -= 1
                 if not orphan.get("complete"):
@@ -2977,7 +3000,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
             next_known = next((n for n in range(i, min(len(records), i + 60)) if main(records[n]) and keys_of[id(records[n])] & far_keys), None)
             near_before: set = next((copied(records[j]) for j in range(i - 1, max(-1, i - 60), -1) if copied(records[j])), set())
             def unwrap_keys(keys: set) -> set:
-                return keys | {("user", t.strip()[:4000]) for k in keys if k[0] == "user" for t, _ in unwrapped(k[1])}
+                return keys | {("user", t.strip()[:KEY_LEN]) for k in keys if k[0] == "user" for t, _ in unwrapped(k[1])}
 
             def holds(role: str, b, keys: set) -> bool:
                 """Whether a copy's block is one of these records' (a user text
@@ -3003,7 +3026,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
             # are copied in the order typed)
             own_keys = {x for x in keys_of.get(id(orphan), ()) if x[0] == "user" and not x[1].startswith("[Request interrupted")} if main(orphan) and (orphan.get("type") in ("user", "attachment") and not only_results(orphan)) else set()
             def holds_own(c: int) -> bool:
-                said = {x[1] for x in _message_keys(*copies[c]) if x[0] == "user"} | {t.strip()[:4000] for b in copies[c][1] if isinstance(b, dict) for t, _ in unwrapped(as_str(b.get("text")))}
+                said = {x[1] for x in _message_keys(*copies[c]) if x[0] == "user"} | {t.strip()[:KEY_LEN] for b in copies[c][1] if isinstance(b, dict) for t, _ in unwrapped(as_str(b.get("text")))}
                 return any(t == own[1] or (len(t) >= 6 and own[1].startswith(t.rstrip("…"))) for t in said for own in own_keys)  # (or cut short in its copy)
             own_copy = next((c for c in range(max(lo, 0), hi + 1) if copies[c][0] == "user" and holds_own(c)), None) if own_keys else None
             typed_orphan = bool(own_keys) and orphan.get("type") == "user" and any(plain_prompt(x) for x in own_keys) and not any(
@@ -3164,7 +3187,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                                 used.add(id(b))
                             continue
                         for t, typed in found:
-                            if admit(("user", t.strip()[:4000])):
+                            if admit(("user", t.strip()[:KEY_LEN])):
                                 texts.append((t, typed))
                                 used.add(id(b))
                         continue
@@ -3319,7 +3342,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
             for r in added:
                 content = (r.get("message") or {}).get("content")
                 whole = (
-                    {(as_str(r.get("kind")), as_str(r.get("text")).strip()[:4000])} if r.get("type") == "corrupt" and r.get("complete") and as_str(r.get("text")).strip()
+                    {(as_str(r.get("kind")), as_str(r.get("text")).strip()[:KEY_LEN])} if r.get("type") == "corrupt" and r.get("complete") and as_str(r.get("text")).strip()
                     else _message_keys(as_str((r.get("message") or {}).get("role")) or as_str(r.get("type")), content) if isinstance(content, str) else None
                 )
                 if whole:
@@ -3479,7 +3502,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
             # prompt typed after the last message would have been sent, so
             # what was lost was the harness's bookkeeping, a turn's duration)
             tail = _message_keys(*copies[-1]) if copies else set()
-            tail |= {("user", t.strip()[:4000]) for k in tail if k[0] == "user" for t, _ in unwrapped(k[1])}
+            tail |= {("user", t.strip()[:KEY_LEN]) for k in tail if k[0] == "user" for t, _ in unwrapped(k[1])}
             # (and the last message is Claude's, with no copy: a request sent
             # after it would have copied it)
             # (unless the orphan is the turn's duration itself: its parent,
@@ -3794,11 +3817,11 @@ def _reply_first(copies: list, lines: dict[int, int], records: list[dict], order
         asked = {x for x in _message_keys(role, blocks) if plain_prompt(x)}
         if not asked:
             # (a copy cut inside its prompt, the rest shown from its record)
-            asked = {("user", as_str(b["_cut_before"])[:4000]) for b in blocks if isinstance(b, dict) and b.get("_cut_before")}
+            asked = {("user", as_str(b["_cut_before"])[:KEY_LEN]) for b in blocks if isinstance(b, dict) and b.get("_cut_before")}
             asked = {x for x in asked if plain_prompt(x)}
         if not asked:
             # (or a prompt whose copy was cut, its record lost: by what can be read)
-            asked = {("user", as_str(b.get("text")).strip()[:4000]) for b in blocks if isinstance(b, dict) and b.get("_partial") and b.get("type") == "text" and len(as_str(b.get("text")).strip()) > 6}
+            asked = {("user", as_str(b.get("text")).strip()[:KEY_LEN]) for b in blocks if isinstance(b, dict) and b.get("_partial") and b.get("type") == "text" and len(as_str(b.get("text")).strip()) > 6}
             asked = {x for x in asked if not x[1].startswith(("[Request interrupted", "<"))}
         said = _said_keys(reply) or [k for b in reply if (k := _block_key("assistant", b)) is not None and k[0] == "thinking"][:1]  # (a copy cut after its thinking: by that)
         only_attached = bool(blocks) and all(isinstance(b, dict) and attachment_note(b) for b in blocks)  # (a prompt of only an image)
@@ -3820,7 +3843,7 @@ def _reply_first(copies: list, lines: dict[int, int], records: list[dict], order
         if r.get("type") == "user" and not only_results(r):
             return _message_keys("user", (r.get("message") or {}).get("content"))
         if r.get("type") == "corrupt" and r.get("kind") == "user" and r.get("complete") and as_str(r.get("text")).strip():
-            return {("user", as_str(r.get("text")).strip()[:4000])}
+            return {("user", as_str(r.get("text")).strip()[:KEY_LEN])}
         return None
     prompt_recs = sorted(
         (r["_line"], r.get("parentUuid"), keys)
@@ -4678,7 +4701,7 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
         """The last summary's copy whose record is not intact."""
         return next((k for k in range(len(copies) - 1, -1, -1) if _is_summary(*copies[k]) and not any(x[1] in intact or x[1] in intact_starts for x in _message_keys(*copies[k]) if SUMMARY_START_RE.match(x[1]))), None)
 
-    intact_starts = {t.strip()[:4000] for t in intact if SUMMARY_START_RE.match(t.strip())}
+    intact_starts = {t.strip()[:KEY_LEN] for t in intact if SUMMARY_START_RE.match(t.strip())}
 
     def between(i: int) -> range | None:
         """The copies sent between the known messages around records[i]."""
@@ -6769,7 +6792,7 @@ def build_turns(chain: list[dict], opts, subagent: bool = False) -> list[Turn]:
             if rec.get("kind") in (None, "", "assistant", "call") and not as_str(rec.get("text")).strip():
                 unread_at[0] = len(turns)
             kind, text = rec.get("kind"), as_str(rec.get("text"))
-            lost = "could not be read: the transcript is damaged here"
+            lost = "could not be read: the transcript is damaged here" if not rec.get("_too_deep") else "could not be read: its record is whole, but nested too deeply to read"
             unsure = "> ⚠️\U000f4e01 _The transcript is damaged here, so it can't be confirmed that the user typed this._"
             copy_note = COPY_NOTE
             if rec.get("_from_gap"):
@@ -9298,6 +9321,9 @@ _CALL_PASSWORD = r"(\"[^\"\n]{4,100}\"|'[^'\n]{4,100}')"
 # `Forgot password — Sprint24` is a task, not a password.
 _NOT_TASK = "".join(rf"(?<!\b{w} )" for w in _TASK_WORDS)
 GIVEN_PASSWORD_RES = [
+    # (`the secret is: X` in prose, where "secret" is often only a word: X
+    # masked only when made up, or a passphrase of four words or more)
+    *((w, re.compile(r"(?#made-up)(?#or-phrase)((?<![\w-])(?:the|my|our|your|The|My|Our|Your)[ \t]+(?:secret|passphrase)[ \t]+is[ \t]*:?[ \t]+)([^\s\"'`,;.]{8,100})(?=[.,;]?(?:\s|$))")) for w in ("secret is", "passphrase is")),
     # (an ODBC connection string's password in braces, which may hold `;`)
     *((w, re.compile(r"(?#judged)((?:^|(?<=[\s;\"']))(?i:PWD|password)[ \t]?=[ \t]?\{)([^{}\n]{4,100})(?=\})", re.M)) for w in ("PWD", "Pwd", "pwd", "assword", "ASSWORD")),
     # (a quoted password with a quote in it written twice: `'it''s-Secret9'`)
@@ -11097,7 +11123,7 @@ class Redactor:
                 value = value[: len(value) - len(tail)]
                 if "(?#or-" in m.re.pattern and PACKAGE_VERSION_RE.fullmatch(value):
                     return m.group(0)
-                if "(?#made-up)" in m.re.pattern and not generated_word(value) and not (re.fullmatch(r"[0-9a-f]{32}", value) and re.search(r"(?i)^[ \t\"'`]*(?:is|as)[ \t]+(?:the|my)[ \t]+password\b", m.string[m.end() : m.end() + 40])) and not ("(?#or-human)" in m.re.pattern and (human_password(value) or (re.fullmatch(r"[0-9a-f]{32}", value) and "\n" not in m.group(1)))) and not ("(?#or-common)" in m.re.pattern and re.fullmatch(r"[A-Z]?[a-z]{4,}\d{2,}[!@#$%&*?]{1,3}", value)):
+                if "(?#made-up)" in m.re.pattern and not generated_word(value) and not (re.fullmatch(r"[0-9a-f]{32}", value) and re.search(r"(?i)^[ \t\"'`]*(?:is|as)[ \t]+(?:the|my)[ \t]+password\b", m.string[m.end() : m.end() + 40])) and not ("(?#or-human)" in m.re.pattern and (human_password(value) or (re.fullmatch(r"[0-9a-f]{32}", value) and "\n" not in m.group(1)))) and not ("(?#or-common)" in m.re.pattern and re.fullmatch(r"[A-Z]?[a-z]{4,}\d{2,}[!@#$%&*?]{1,3}", value)) and not ("(?#or-phrase)" in m.re.pattern and re.fullmatch(r"[a-z]{3,12}(?:-[a-z]{3,12}){3,}", value)):
                     return m.group(0)  # (`use 1Password for the password`)
                 if "(?#opaque)" in m.re.pattern:
                     named_key = "(?#named)" in m.re.pattern or re.search(r"(?i)api|secret|auth|access|client", m.group(1))
@@ -12342,7 +12368,10 @@ def cmd_export(args, profiles):
     if args.kept_unknown:
         warn("what the last compaction kept of the conversation before it can't be told: the record that says so is lost" + {"all": " (this export shows all of it)", "since": " (this export shows what came since the compaction before it)"}.get(args.kept_unknown, ""))
     args.compacted = any(_is_boundary(r) or _opens_compacted(r) or r.get("_after_compact") for r in chain)
-    cut = [r for r in records if not r.get("_from_gap") and (r.get("kind") not in ("other",) if r.get("type") == "corrupt" else r.get("_was_cut") or as_str(r.get("uuid")).startswith("damaged"))]
+    deep = [r for r in records if r.get("_too_deep")]
+    if deep and args.readable:
+        warn(f"{len(deep)} record(s) in this transcript are nested too deeply to read; the export marks where they were")
+    cut = [r for r in records if not r.get("_from_gap") and not r.get("_too_deep") and (r.get("kind") not in ("other",) if r.get("type") == "corrupt" else r.get("_was_cut") or as_str(r.get("uuid")).startswith("damaged"))]
     if cut and args.readable:
         warn(f"{len(cut)} record(s) in this transcript are damaged (cut off mid-write); the export marks those it couldn't show in full, and records written right after one may be missing too" + ("; damaged tool calls and results aren't marked with --tools none" if args.tools == "none" else ""))
     args.compact_cut = args.since_compact and next((_cut_short(records, i) for i in range(len(records) - 1, -1, -1) if _is_boundary(records[i])), False)

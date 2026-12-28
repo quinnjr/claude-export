@@ -2923,3 +2923,69 @@ class Round115(Base):
     def test_missing_call_note_allows_the_unread_record_above(self):
         body, _, _ = self.built(["par"], False, True, {3: 112, 6: None, 7: 118}, "uc")
         self.assertTrue(ordered(body, ["could not be read", "OUTB0p second", "or is the one above that could not be read", "OUTA0p first", "RPL0p both"]), body)
+
+
+class Round116(Base):
+    """Round 116's findings."""
+
+    built = Round112.built
+
+    def long_replies(self, pf):
+        log = "".join(f"12:00:{i % 60:02d} ERROR worker-{i} timed out at step {i}\n" for i in range(140))
+        s = Session()
+        prev = None
+        for n, p in enumerate([f"Here is the log:\n{log}\nWhat is wrong?", f"Here is the log:\n{log}\nHow do I fix it?", "thanks, final question"]):
+            s.prompt(p, copy=False)
+            if prev and not pf:
+                s.copy("assistant", prev)
+            s.copy("user", [{"type": "text", "text": p}])
+            if prev and pf:
+                s.copy("assistant", prev)
+            prev = s.reply(f"Looking at the log:\n{log}\nREPLY{n} answer number {n}")
+        return s
+
+    def test_replies_alike_for_4000_characters_told_apart(self):
+        for pf in (True, False):
+            s = self.long_replies(pf)
+            lines = s.jsonl()
+            for name, damaged in (("cut", [x[:1000] if i == 2 else x for i, x in enumerate(lines)]), ("lost", [x for i, x in enumerate(lines) if i != 2]),
+                                  ("cut5k", [x[:5200] if i == 5 else x for i, x in enumerate(lines)])):
+                out, err, code = self.run_tool(s.write(self.dir / f"{name}{pf}", damaged), "--tools", "full")
+                self.assertEqual(code, 0, err)
+                body = out[out.find("## Turn 1 "):]
+                self.assertTrue(ordered(body, ["REPLY0 answer", "REPLY1 answer", "thanks, final question", "REPLY2 answer"]), (name, pf, body[-3000:]))
+                for n in range(3):
+                    self.assertEqual(body.count(f"REPLY{n} answer"), 1, (name, pf))
+
+    def test_attachment_note_only_on_its_own_prompt(self):
+        for kinds in (["reject", "doc"], ["intr", "image"]):
+            s, _ = layouts.build(kinds, True)
+            lines = s.jsonl()
+            i = next(n for n, x in enumerate(lines) if '"uuid"' in x and "[Request interrupted" in x)
+            cut = lines[i].index("[Request") - 12
+            out, err, code = self.run_tool(s.write(self.dir / "_".join(kinds), [x[:cut] if n == i else x for n, x in enumerate(lines)]), "--tools", "full")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(len(re.findall(r"_\[(?:document|image)[^\]]*attached", out)), 1, out)
+            self.assertTrue(ordered(out, ["Request interrupted", "PRM1x", "attached"]), out)
+
+    def test_made_up_secret_after_the_secret_is_masked(self):
+        r = session.load_tool().Redactor(True)
+        for secret in ("correct-horse-battery-staple", "Zq8mWx3rT9pL"):
+            self.assertNotIn(secret, r.text(f"the secret is: {secret}"))
+        for prose in ("the secret is: to keep trying", "The secret is persistence.", "the secret is: well-known-trick"):
+            self.assertEqual(r.text(prose), prose)
+
+    def test_record_nested_too_deeply_is_not_called_cut(self):
+        s = Session()
+        s.prompt("PRM0 go")
+        s.call("tu1", "X", {"a": 1})
+        s.result("tu1", "OUT0")
+        s.reply("RPL0 done")
+        lines = s.jsonl()
+        i = next(n for n, x in enumerate(lines) if '"tool_use"' in x and '"uuid"' in x)
+        lines[i] = lines[i].replace('{"a":1}', '{"a":' + "[" * 200000 + "]" * 200000 + "}")
+        out, err, code = self.run_tool(s.write(self.dir / "deep", lines), "--tools", "full")
+        self.assertEqual(code, 0, err)
+        self.assertIn("nested too deeply to read", out)
+        self.assertNotIn("cut off mid-write", err)
+        self.assertTrue(ordered(out, ["PRM0 go", "OUT0", "RPL0 done"]), out)
