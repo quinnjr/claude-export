@@ -3074,3 +3074,68 @@ class Round117(Base):
         out, err, code = self.run_tool(s.write(self.dir / "same", [x for i, x in enumerate(lines) if i != lost]), "--tools", "full")
         self.assertEqual(code, 0, err)
         self.assertEqual(out.count("Done."), 3, out)
+
+
+class Round118(Base):
+    """Round 118's findings."""
+
+    def test_bare_carriage_returns_keep_every_line(self):
+        s = Session()
+        s.prompt("PD line1\r\nline2\rline3")
+        call = s.call("tu1", "Bash", {"command": "cat old.csv"})
+        s.result("tu1", "id,name\r1,alpha\r2,beta\r3,gamma")
+        s.reply("RPL ok")
+        out, err, code = self.run_tool(s.write(self.dir / "cr"), "--tools", "full")
+        self.assertEqual(code, 0, err)
+        for t in ("line1", "line2", "line3", "id,name", "1,alpha", "2,beta", "3,gamma"):
+            self.assertIn(t, out)
+
+    def test_progress_redraws_still_collapse(self):
+        tool = session.load_tool()
+        self.assertEqual(tool.strip_controls(" 10%|##  |\r 50%|#####|\r100%|##########|"), "100%|##########|")
+        self.assertEqual(tool.strip_controls("12/40 files\r40/40 files"), "40/40 files")
+
+    def test_passwords_said_around_the_word_masked(self):
+        r = session.load_tool().Redactor(True)
+        for text, secret in (("use hunter2pass! as the password", "hunter2pass"), ("It asks for a password, I typed Rabbit-Hole-93 and it worked", "Rabbit-Hole-93")):
+            self.assertNotIn(secret, r.text(text))
+        for prose in ("use KeePassXC2 as the password manager", "I reset the password, then I typed npm install and it worked"):
+            self.assertEqual(r.text(prose), prose)
+
+    def test_stray_line_with_a_null_parent_does_not_hide_the_conversation(self):
+        s, _ = layouts.build(["plain"], False)
+        for name, extra in (("cut", '{"parentUuid":null,"isSidechain":false,"message":{"role":"user","content":"x'),
+                            ("queued", '{"parentUuid":null,"isSidechain":false,"type":"attachment","attachment":{"type":"queued_command","prompt":"QQ"},"uuid":"q1"}'),
+                            ("cmd", '{"parentUuid":null,"isSidechain":false,"type":"system","subtype":"local_command","content":"<command-name>/zz</command-name>","uuid":"q2"}')):
+            out, err, code = self.run_tool(s.write(self.dir / name, [*s.jsonl(), extra]), "--tools", "full")
+            self.assertEqual(code, 0, err)
+            self.assertTrue(ordered(out, ["PRM0x", "RPL0a", "PRM1x", "RPL1z"]), (name, out))
+
+    def test_typed_prompts_with_placeholders_or_custom_elements_rebuilt(self):
+        image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+        for n, second in enumerate(("[Image #1] PRB look at this", "[Pasted text #1 +12 lines] PRB explain", "<my-button> PRB does not render", [image])):
+            for drop in ("RPLA", "PRB"):
+                if drop == "PRB" and not isinstance(second, str):
+                    drop = "image"
+                s = Session()
+                prev = None
+                for p, r in (("PRA first question", "RPLA first answer"), (second, "RPLB second answer")):
+                    s.prompt(p, copy=False)
+                    s.copy("user", [{"type": "text", "text": p}] if isinstance(p, str) else p)
+                    if prev is not None:
+                        s.copy("assistant", prev)
+                    prev = s.reply(r)
+                lines = s.jsonl()
+                lost = next(i for i, x in enumerate(lines) if '"uuid"' in x and (drop in x if drop != "image" else '"type":"image"' in x))
+                out, err, code = self.run_tool(s.write(self.dir / f"p{n}{drop}", [x for i, x in enumerate(lines) if i != lost]), "--tools", "full")
+                self.assertEqual(code, 0, err)
+                self.assertNotIn("hold nothing more", out, (n, drop))
+                self.assertTrue(ordered(out, ["PRA", "RPLA", "PRB" if isinstance(second, str) else "image attached", "RPLB"]), (n, drop, out))
+
+    def test_prompt_that_is_only_a_pasted_reminder_kept(self):
+        s = Session()
+        s.prompt("<system-reminder>\nPASTEDREM my note\n</system-reminder>")
+        s.reply("RPLREM ok")
+        out, err, code = self.run_tool(s.write(self.dir / "rem"))
+        self.assertEqual(code, 0, err)
+        self.assertTrue(ordered(out, ["PASTEDREM my note", "RPLREM ok"]), out)

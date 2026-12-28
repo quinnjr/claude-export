@@ -440,6 +440,18 @@ CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 FORMAT_CHARS_RE = re.compile("[\u00ad\u061c\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb\ufe00-\ufe0e\U000e0000-\U000e01ef]")
 
 
+PROGRESS_PART_RE = re.compile(r"\d{1,3}(?:\.\d+)?\s?%|\d+\s?/\s?\d+|[#=█▏▎▍▌▋▊▉░▒▓⣾⣽⣻⢿⡿⣟⣯⣷|/\\-]{3,}|^\s*[|/\\-]\s")
+
+
+def redrawn(parts: list[str]) -> bool:
+    """Whether the pieces between bare \r are one line redrawn (a progress
+    bar, a spinner, a counter), not lines of their own: each shows
+    progress. Anything else is kept, each piece a line."""
+    if len(parts) < 2:
+        return True
+    return all(PROGRESS_PART_RE.search(p) for p in parts)
+
+
 def strip_controls(text: str) -> str:
     """Remove terminal escapes, control and bidi characters (keeps \\t, \\n)."""
     # A bare \r redraws the line (progress bars): keep what was finally shown.
@@ -451,7 +463,10 @@ def strip_controls(text: str) -> str:
         for line in text.split("\n"):
             if "\r" in line:
                 parts = [p for p in line.split("\r") if p]
-                line = parts[-1] if parts else ""
+                if redrawn(parts):
+                    line = parts[-1] if parts else ""
+                else:
+                    line = "\n".join(parts)  # (old Mac line ends: each is a line)
             out_lines.append(line)
         text = "\n".join(out_lines)
     text = ANSI_RE.sub("", text)
@@ -3239,7 +3254,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                         used.add(id(b))
                 # (what the prompt had besides its text: an image, a document)
                 attached = [n for b in copies[k][1] if role == "user" and id(b) not in used and (n := attachment_note(b))] if role == "user" else []
-                if attached and not keep and not texts and lo is not None and hi is not None and lo < k < hi and all(
+                if attached and not keep and not texts and lo is not None and hi is not None and (lo < k < hi or (k == hi > lo and orphan.get("type") == "assistant")) and all(
                     not isinstance(b, dict) or attachment_note(b) or (b.get("type") == "text" and not as_str(b.get("text")).strip()) for b in copies[k][1]
                 ):
                     texts.append(("", False))  # (a prompt of only an image: lost with nothing else to show)
@@ -4201,15 +4216,21 @@ def plain_prompt(key) -> bool:
     if text.startswith("<"):
         # (Claude Code's tags have hyphenated names; pasted HTML or XML has
         # plain ones: `<div>`, `<p>`)
-        return not re.match(r"</?[a-z][a-z0-9]*(?:[-_][a-z0-9]+)+\b", text)
+        return not text.startswith(HARNESS_TAG_PREFIXES)
     if text.startswith("["):
         return not text.startswith(BRACKET_HARNESS_STARTS)
     return True
 
 
-# (the harness's own bracketed words; a person's `[x]` or `[link](…)` is theirs)
+# (Claude Code's own tags; a person's `<div>`, `<my-button>` or `<app-root>` is theirs)
+HARNESS_TAG_PREFIXES = (
+    "<system-reminder", "<command-", "<local-command", "<bash-", "<task-", "<fork-", "<user-prompt-submit", "<new-diagnostics", "<artifact-content-",
+    "<agent-message", "<cross-session-message", "<tools-used-before-summary", "<persisted-output", "<user-memory", "<ide_", "<post-tool-use", "<session-start",
+)
+# (the harness's own bracketed words; a person's `[x]`, `[link](…)`, or the
+# `[Image #1]` and `[Pasted text …]` Claude Code writes into what they typed, is theirs)
 BRACKET_HARNESS_STARTS = (
-    "[Request interrupted", "[SYSTEM", "[Image", "[Pasted text", "[Orphaned", "[handback", "[Your previous", "[Usage limit", "[Earlier usage", "[Subagent", "[Tool",
+    "[Request interrupted", "[SYSTEM", "[Orphaned", "[handback", "[Your previous", "[Usage limit", "[Earlier usage", "[Subagent", "[Tool",
 )
 
 
@@ -5719,6 +5740,34 @@ def _empty_root(r: dict, records: list[dict]) -> bool:
     return any(x is not r and _is_main_message(x) for x in records)
 
 
+def _stray_end(r: dict, records: list[dict]) -> bool:
+    """A line linked to nothing (its parent null or missing), after the
+    conversation's messages: a stray line, not where the session ended. A
+    compaction's boundary starts afresh, and a prompt sent as one (a rewind
+    to the first prompt) has its copy after it."""
+    if _is_boundary(r) or r.get("isCompactSummary"):
+        return False
+    if r.get("type") == "corrupt":
+        raw = as_str(r.get("raw"))
+        if not re.match(r'\{"parentUuid":null[,}]', raw):
+            return False  # (cut before its link said anything)
+        text = as_str(r.get("text")).strip()
+        at = next((n for n, x in enumerate(records) if x is r), 0)
+        if not any(_is_main_message(x) for x in records[:at]):
+            return False
+        return not (r.get("kind") == "user" and len(text) >= 4 and any(
+            x.get("type") == "api-request-blob" and isinstance(x.get("message"), dict)
+            and any(k[0] == "user" and k[1].startswith(text[:-2] or text) for k in _message_keys("user", x["message"].get("content")))
+            for x in records[at + 1 :]
+        ))
+    if r.get("parentUuid") is not None:
+        return False
+    if _is_main_message(r):
+        return _empty_root(r, records)
+    at = next((n for n, x in enumerate(records) if x is r), 0)
+    return any(_is_main_message(x) for x in records[:at])
+
+
 def active_chain(records: list[dict], since_compact: bool) -> list[dict]:
     """The messages of the branch the session ended on, in order.
 
@@ -5735,7 +5784,7 @@ def active_chain(records: list[dict], since_compact: bool) -> list[dict]:
         (
             r
             for r in reversed(records)
-            if (_is_main_message(r) and not _empty_root(r, records))
+            if not (r.get("parentUuid") is None and _stray_end(r, records)) and (_is_main_message(r)
             or (
                 r.get("type") == "attachment"
                 and not r.get("isSidechain")
@@ -5761,7 +5810,7 @@ def active_chain(records: list[dict], since_compact: bool) -> list[dict]:
                 and r.get("subtype") == "local_command"
                 and not r.get("isSidechain")
                 and isinstance(r.get("uuid"), str)
-            )
+            ))
         ),
         None,
     )
@@ -6735,9 +6784,14 @@ def build_turns(chain: list[dict], opts, subagent: bool = False) -> list[Turn]:
             body = fence(truncate(report, report_limit(opts)), "markdown")
             add("system", f"**{label}:**\n\n{body}", ts, redacted=True)
 
-    def human(text: str, ts, typed: bool = False):
-        """typed: known to come from the human (not an orchestrator's prompt)."""
+    def human(text: str, ts, typed: bool = False, whole: bool = False):
+        """typed: known to come from the human (not an orchestrator's prompt).
+        whole: the prompt's whole text, one string (Claude Code adds its
+        reminders as blocks of their own, so one that is all reminder was
+        pasted: kept)."""
         cleaned = clean_user_text(text, opts.keep_reminders)
+        if whole and not cleaned and text.strip():
+            cleaned = clean_user_text(text, True)
         if subagent and cleaned.startswith("[Request interrupted"):
             add("human", cleaned, ts)  # (the human stopped it: not the orchestrator's task prompt)
             return
@@ -7037,7 +7091,7 @@ def build_turns(chain: list[dict], opts, subagent: bool = False) -> list[Turn]:
                 notify(user_text(content), ts)
                 continue
             if isinstance(content, str):
-                human(content, ts)
+                human(content, ts, whole=True)
                 continue
             has_results = any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content or [])
             for b in content or []:
@@ -9389,6 +9443,10 @@ _CALL_PASSWORD = r"(\"[^\"\n]{4,100}\"|'[^'\n]{4,100}')"
 # `Forgot password — Sprint24` is a task, not a password.
 _NOT_TASK = "".join(rf"(?<!\b{w} )" for w in _TASK_WORDS)
 GIVEN_PASSWORD_RES = [
+    # (a password said before the word: `use X as the password`; or typed
+    # after it: `it asks for a password, I typed X`)
+    ("assword", re.compile(r"(?#made-up)(?#or-human)(?#or-mixed)((?<![\w-])(?i:use|used|using|try|tried|set|typed|entered|enter|chose|picked)[ \t]+)([^\s\"'`,;]{6,64})(?=[ \t]+(?i:as|for)[ \t]+(?:the|my|your|a|our)[ \t]+(?:new[ \t]+)?(?i:password|passphrase)\b(?![ \t]+(?i:manager|hash|hasher|field|policy|reset|prompt|store|vault|generator|rule)))")),
+    ("assword", re.compile(r"(?#made-up)(?#or-human)(?#or-mixed)((?i:\bpass(?:word|phrase)\b)[^.\n]{0,60}?\b(?:I|we|you|they)[ \t]+(?i:typed|entered|used|tried|put[ \t]+in)[ \t]+)([^\s\"'`,;]{6,64}?)(?=[.,;!?]?(?:\s|$))")),
     # (`the secret is: X` in prose, where "secret" is often only a word: X
     # masked only when made up, or a passphrase of four words or more)
     *((w, re.compile(r"(?#made-up)(?#or-phrase)((?<![\w-])(?:the|my|our|your|The|My|Our|Your)[ \t]+(?:secret|passphrase)[ \t]+is[ \t]*:?[ \t]+)([^\s\"'`,;.]{8,100})(?=[.,;]?(?:\s|$))")) for w in ("secret is", "passphrase is")),
@@ -11191,7 +11249,7 @@ class Redactor:
                 value = value[: len(value) - len(tail)]
                 if "(?#or-" in m.re.pattern and PACKAGE_VERSION_RE.fullmatch(value):
                     return m.group(0)
-                if "(?#made-up)" in m.re.pattern and not generated_word(value) and not (re.fullmatch(r"[0-9a-f]{32}", value) and re.search(r"(?i)^[ \t\"'`]*(?:is|as)[ \t]+(?:the|my)[ \t]+password\b", m.string[m.end() : m.end() + 40])) and not ("(?#or-human)" in m.re.pattern and (human_password(value) or (re.fullmatch(r"[0-9a-f]{32}", value) and "\n" not in m.group(1)))) and not ("(?#or-common)" in m.re.pattern and re.fullmatch(r"[A-Z]?[a-z]{4,}\d{2,}[!@#$%&*?]{1,3}", value)) and not ("(?#or-phrase)" in m.re.pattern and re.fullmatch(r"[a-z]{3,12}(?:-[a-z]{3,12}){3,}", value)):
+                if "(?#made-up)" in m.re.pattern and not generated_word(value) and not (re.fullmatch(r"[0-9a-f]{32}", value) and re.search(r"(?i)^[ \t\"'`]*(?:is|as)[ \t]+(?:the|my)[ \t]+password\b", m.string[m.end() : m.end() + 40])) and not ("(?#or-human)" in m.re.pattern and (human_password(value) or (re.fullmatch(r"[0-9a-f]{32}", value) and "\n" not in m.group(1)))) and not ("(?#or-common)" in m.re.pattern and re.fullmatch(r"[A-Z]?[a-z]{4,}\d{2,}[!@#$%&*?]{1,3}", value)) and not ("(?#or-mixed)" in m.re.pattern and len(value) >= 8 and re.search(r"\d", value) and re.search(r"[A-Z]", value) and re.search(r"[a-z]", value) and not looks_fake(value)) and not ("(?#or-phrase)" in m.re.pattern and re.fullmatch(r"[a-z]{3,12}(?:-[a-z]{3,12}){3,}", value)):
                     return m.group(0)  # (`use 1Password for the password`)
                 if "(?#opaque)" in m.re.pattern:
                     named_key = "(?#named)" in m.re.pattern or re.search(r"(?i)api|secret|auth|access|client", m.group(1))
@@ -12437,7 +12495,14 @@ def cmd_export(args, profiles):
         warn("what the last compaction kept of the conversation before it can't be told: the record that says so is lost" + {"all": " (this export shows all of it)", "since": " (this export shows what came since the compaction before it)"}.get(args.kept_unknown, ""))
     args.compacted = any(_is_boundary(r) or _opens_compacted(r) or r.get("_after_compact") for r in chain)
     in_chain = {id(r) for r in chain}
-    stray = [r for r in records if r.get("type") in ("user", "assistant") and r.get("parentUuid") is None and id(r) not in in_chain and _empty_root(r, records)]
+    stray = [
+        r for r in records
+        if id(r) not in in_chain and r.get("parentUuid") is None and not r.get("isSidechain") and (
+            r.get("type") in ("user", "assistant", "corrupt")
+            or (r.get("type") == "attachment" and isinstance(r.get("attachment"), dict) and r["attachment"].get("type") == "queued_command")
+            or (r.get("type") == "system" and (r.get("subtype") == "local_command" or state_notice(r)))
+        ) and _stray_end(r, records)
+    ]
     if stray and args.readable:
         warn(f"{len(stray)} record(s) linked to no earlier message were left out: they look like stray lines, not part of the conversation")
     deep = [r for r in records if r.get("_too_deep")]
