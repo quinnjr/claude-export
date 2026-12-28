@@ -980,10 +980,32 @@ def strip_edge_reminders(text: str) -> str:
     return text
 
 
+HARNESS_TAG_HEAD_RE = re.compile(
+    r"\s*<(command-name|command-message|command-args|command-contents|local-command-caveat|bash-input|bash-stdout|bash-stderr|local-command-stdout|local-command-stderr)>"
+)
+
+
+def harness_only(text: str) -> bool:
+    """Whether a prompt is only Claude Code's tags (a slash command, a `!`
+    command and its output, a caveat), with nothing a person typed besides."""
+    at = 0
+    for _ in range(64):
+        m = HARNESS_TAG_HEAD_RE.match(text, at)
+        if m is None:
+            break
+        end = text.find(f"</{m.group(1)}>", m.end())
+        if end < 0:
+            return False
+        at = end + len(m.group(1)) + 3
+    return at > 0 and not text[at:].strip()
+
+
 def clean_user_text(text: str, keep_reminders: bool) -> str:
     if not keep_reminders:
         text = strip_edge_reminders(text)
     text = FORK_BOILERPLATE_RE.sub("", text)
+    if not harness_only(text):
+        return text.strip()  # (tags a person typed or pasted: their words, as written)
     head = text.lstrip()
     name = COMMAND_NAME_RE.search(text) if head.startswith(("<command-name>", "<command-message>")) else None
     if name:
@@ -1212,7 +1234,7 @@ def damaged_records(line: str, number: int) -> list[dict]:
     if starts and starts[0] > 0 and (UUID_RE.search(line[: starts[0]]) or (starts[0] >= 3 and RECORD_START.startswith(line[: starts[0]]))):
         starts.insert(0, 0)
     if not starts:
-        if line.startswith("{") and not UUID_RE.search(line) and not (len(line.strip()) >= 3 and RECORD_START.startswith(line.strip())):
+        if line.startswith("{") and not UUID_RE.search(line) and not (len(line.strip()) >= 1 and RECORD_START.startswith(line.strip())):
             return []  # not a conversation record (API request data)
         starts = [0]
     found = []
@@ -1465,7 +1487,7 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
                     line = line[at:]  # (a copy cut off mid-write, a record written after it: that record)
             # Only records with a uuid take part in the conversation; skipping
             # the rest (API request blobs etc.) unparsed saves time and memory.
-            if '"uuid"' not in line and (line.startswith('{"type"') or (line.startswith("{") and not line.startswith(RECORD_START) and not (3 <= len(line.strip()) < len(RECORD_START) and RECORD_START.startswith(line.strip())))):
+            if '"uuid"' not in line and (line.startswith('{"type"') or (line.startswith("{") and not line.startswith(RECORD_START) and not (1 <= len(line.strip()) < len(RECORD_START) and RECORD_START.startswith(line.strip())))):
                 if links is not None and line.startswith('{"type":"queue-operation"') and ("<task-id>" in line or "[Subagent hand-back]" in line):
                     # A background task's end, as it happened (Claude may not have seen it).
                     op = _loads(line)
@@ -2003,6 +2025,9 @@ def before_compaction(records: list[dict], i: int) -> bool:
     return False
 
 
+PROMPT_FIRST: list = [None]  # (the file being read writes a reply's copy after the next prompt's)
+
+
 def fill_gaps(records: list[dict], copies: list[tuple[str, list]], start_ok: bool = False, end_ok: bool = True, copy_lines: dict | None = None) -> list[dict]:
     """Put back what records lost whole the copies hold (see _fill_gaps),
     then what was lost at the very end, which leaves no orphan."""
@@ -2113,7 +2138,7 @@ def fill_gaps(records: list[dict], copies: list[tuple[str, list]], start_ok: boo
         if final is not None and copies and all(copy_lines.get(id(blocks), -1) >= 0 for _, blocks in copies):
             before = [k for k, (_, blocks) in enumerate(copies) if copy_lines[id(blocks)] < final]
             last = before[-1] if before else -1
-    if last is None or not end_ok or not (tail_lost or any(key[0] in ("assistant", "call", "result") or plain_prompt(key) for role, blocks in copies[last + 1 :] for key in keys(role, blocks))):
+    if last is None or not end_ok or not (tail_lost or any(key[0] in ("assistant", "call", "result") or plain_prompt(key) or slash_prompt(key) for role, blocks in copies[last + 1 :] for key in keys(role, blocks))):
         return out
     marker = {"type": "system", "subtype": "lost_end", "uuid": "lost-end", "parentUuid": "lost-end-parent", "isSidechain": side, "timestamp": "", "_lost_end": True, "_lost_from": last}
     # (one message there, and the file's last record a cut one nothing could be
@@ -2571,7 +2596,18 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                     # (before that prompt's own copy: after it, it is a later reply's)
                     asked = keys_of.get(id(rec_by_line[g]), set()) if g in rec_by_line else set()
                     sent = min((copy_lines.get(id(copies[k][1]), 1 << 62) for x in asked for k in pos.get(x, ()) if copy_lines.get(id(copies[k][1]), -1) > g), default=1 << 62)
-                    own[j] = [k for k in pos[key] if g < copy_lines.get(id(copies[k][1]), -1) < min(until, nxt, sent)][:1]
+                    # (that copy opening with an interruption's mark: the record
+                    # lost was the interruption, not a reply, and a file that
+                    # copies a reply after the next prompt's copy has this
+                    # one's there)
+                    marked = PROMPT_FIRST[0] and key[0] == "assistant" and any(
+                        copy_lines.get(id(copies[k][1]), -1) == sent and copies[k][0] == "user" and isinstance(copies[k][1], list) and copies[k][1]
+                        and isinstance(copies[k][1][0], dict) and as_str(copies[k][1][0].get("text")).lstrip().startswith("[Request interrupted")
+                        for k in range(len(copies))
+                    )
+                    # (or, where the file copies a reply after the next
+                    # prompt's copy, just after that copy)
+                    own[j] = [k for k in pos[key] if g < copy_lines.get(id(copies[k][1]), -1) < min(until, nxt, sent if not marked else 1 << 62)][:1]
             if key[0] == "user":
                 for j in range(len(own) - 1, -1, -1):
                     # (parts of one merged copy: the records it was sent with
@@ -4157,7 +4193,24 @@ def _drop_redumps(copies: list, apart=lambda i: False, roots: set = frozenset(),
 def plain_prompt(key) -> bool:
     """Whether a copy's text reads as something typed, not the harness's own
     words (`<system-reminder>`, `[Request interrupted`)."""
-    return key[0] == "user" and bool(key[1].strip()) and not key[1].lstrip().startswith(("<", "[", "Caveat:"))
+    if key[0] != "user":
+        return False
+    text = key[1].lstrip()
+    if not text or text.startswith("Caveat:"):
+        return False
+    if text.startswith("<"):
+        # (Claude Code's tags have hyphenated names; pasted HTML or XML has
+        # plain ones: `<div>`, `<p>`)
+        return not re.match(r"</?[a-z][a-z0-9]*(?:[-_][a-z0-9]+)+\b", text)
+    if text.startswith("["):
+        return not text.startswith(BRACKET_HARNESS_STARTS)
+    return True
+
+
+# (the harness's own bracketed words; a person's `[x]` or `[link](…)` is theirs)
+BRACKET_HARNESS_STARTS = (
+    "[Request interrupted", "[SYSTEM", "[Image", "[Pasted text", "[Orphaned", "[handback", "[Your previous", "[Usage limit", "[Earlier usage", "[Subagent", "[Tool",
+)
 
 
 def slash_prompt(key) -> bool:
@@ -4565,6 +4618,7 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
     _mark_kept(records, copies, copy_lines)
     order: dict = {}
     copies = _place_replayed(_reply_first(copies, copy_lines, records, order), copy_lines, said_at, records)
+    PROMPT_FIRST[0] = order.get("prompt_first")
     written = [copy_lines.get(id(blocks), -1) for _, blocks in copies]
     copies = _drop_redumps(copies, lambda i: i > 0 and written[i] > written[i - 1] >= 0 and bisect.bisect_left(said_at, written[i]) > bisect.bisect_right(said_at, written[i - 1]), {
         k for r in records if r.get("type") == "user" and "parentUuid" in r and r["parentUuid"] is None and not r.get("isCompactSummary") and isinstance(r.get("message"), dict)
@@ -5387,7 +5441,7 @@ def cut_in_link(r: dict, records: list[dict]) -> bool:
     """Whether a conversation record was cut inside its parent's uuid, which
     may be the last messages' (nothing says it isn't)."""
     raw = as_str(r.get("raw")).strip()
-    if len(raw) >= 3 and RECORD_START.startswith(raw):
+    if len(raw) >= 1 and RECORD_START.startswith(raw):
         return True
     m = re.match(r'\{"parentUuid":"?([0-9a-f-]{0,36})$', raw)
     if not m or m.group(1) == "":
@@ -5638,8 +5692,22 @@ def _empty_root(r: dict, records: list[dict]) -> bool:
     messages that do: it is not where the session ended."""
     if r.get("parentUuid") is not None:
         return False
+    at = next((n for n, x in enumerate(records) if x is r), 0)
+    if not any(_is_main_message(x) for x in records[:at]):
+        return False  # (the session's first message)
+    # (a message linked to nothing after others: a stray line, not a new
+    # start, unless it is a prompt sent as one; a rewind to the first prompt
+    # writes `"parentUuid":null` and sends it, so its copy follows)
+    if "parentUuid" not in r or r.get("type") != "user" or r.get("isMeta"):
+        return True
     message = r.get("message")
     content = message.get("content") if isinstance(message, dict) else None
+    said = {k[1] for k in _message_keys("user", content)}
+    if said and not any(
+        x.get("type") == "api-request-blob" and isinstance(x.get("message"), dict) and said & {k[1] for k in _message_keys("user", x["message"].get("content"))}
+        for x in records[at + 1 :]
+    ):
+        return True
     if isinstance(content, str):
         if content.strip():
             return False
@@ -12368,6 +12436,10 @@ def cmd_export(args, profiles):
     if args.kept_unknown:
         warn("what the last compaction kept of the conversation before it can't be told: the record that says so is lost" + {"all": " (this export shows all of it)", "since": " (this export shows what came since the compaction before it)"}.get(args.kept_unknown, ""))
     args.compacted = any(_is_boundary(r) or _opens_compacted(r) or r.get("_after_compact") for r in chain)
+    in_chain = {id(r) for r in chain}
+    stray = [r for r in records if r.get("type") in ("user", "assistant") and r.get("parentUuid") is None and id(r) not in in_chain and _empty_root(r, records)]
+    if stray and args.readable:
+        warn(f"{len(stray)} record(s) linked to no earlier message were left out: they look like stray lines, not part of the conversation")
     deep = [r for r in records if r.get("_too_deep")]
     if deep and args.readable:
         warn(f"{len(deep)} record(s) in this transcript are nested too deeply to read; the export marks where they were")

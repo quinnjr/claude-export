@@ -2989,3 +2989,88 @@ class Round116(Base):
         self.assertIn("nested too deeply to read", out)
         self.assertNotIn("cut off mid-write", err)
         self.assertTrue(ordered(out, ["PRM0 go", "OUT0", "RPL0 done"]), out)
+
+
+class Round117(Base):
+    """Round 117's findings."""
+
+    def test_last_prompt_starting_with_a_tag_or_bracket_rebuilt(self):
+        for n, last in enumerate(("<div>PRM1x pasted html</div> why?", "[PRM1x] a bracketed start", "[link](http://example.invalid) PRM1x see this")):
+            s = Session()
+            s.prompt("PRM0x first question")
+            s.reply("RPL0a plain answer")
+            s.prompt(last)
+            lines = s.jsonl()
+            lost = next(i for i, x in enumerate(lines) if '"uuid"' in x and "PRM1x" in x)
+            out, err, code = self.run_tool(s.write(self.dir / f"t{n}", [x for i, x in enumerate(lines) if i != lost]))
+            self.assertEqual(code, 0, err)
+            self.assertTrue(ordered(out, ["PRM0x", "RPL0a", "PRM1x"]), out)
+
+    def test_interrupted_reply_rebuilt_when_prompts_start_with_a_tag(self):
+        s, _ = layouts.build(["intr"], True)
+        lines = [x.replace("PRM", "<p>PRM") for x in s.jsonl()]
+        reply = next(i for i, x in enumerate(lines) if '"uuid"' in x and "RPL0i" in x)
+        out, err, code = self.run_tool(s.write(self.dir / "intr", [x for i, x in enumerate(lines) if i != reply]), "--tools", "full")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(ordered(out, ["PRM0x", "RPL0i", "PRM1x"]), out)
+
+    def test_tags_a_person_typed_kept(self):
+        s = Session()
+        s.prompt("Sample: <command-message>KEEP1 running</command-message> and <local-command-caveat>KEEP2</local-command-caveat> end.")
+        s.reply("ok")
+        s.prompt("<bash-input>KEEP3 pasted</bash-input>\nThis is what I got. Please explain KEEP4.")
+        s.reply("ok")
+        s.prompt("<command-message>review is running</command-message>\n<command-name>/review</command-name>")
+        s.reply("ok")
+        out, err, code = self.run_tool(s.write(self.dir / "tags"))
+        self.assertEqual(code, 0, err)
+        for t in ("KEEP1", "KEEP2", "KEEP3", "KEEP4", "/review"):
+            self.assertIn(t, out)
+        self.assertNotIn("review is running", out)
+
+    def test_last_line_cut_to_a_brace_noted(self):
+        s = Session()
+        s.prompt("PRM0 hi")
+        s.reply("RPL0 a")
+        s.prompt("PRM1 next")
+        s.reply("RPL1 final")
+        lines = s.jsonl()
+        for cut in (1, 2):
+            out, err, code = self.run_tool(s.write(self.dir / f"b{cut}", [*lines[:-1], lines[-1][:cut]]))
+            self.assertEqual(code, 0, err)
+            self.assertTrue(ordered(out, ["PRM1 next", "could not be read"]), out)
+
+    def test_stray_unlinked_record_last_does_not_hide_the_conversation(self):
+        s = Session()
+        s.prompt("PROMPT-ONE please")
+        s.reply("REPLY-ONE here")
+        s.prompt("PROMPT-TWO please")
+        s.reply("REPLY-TWO here")
+        for name, extra in (("nokey", '{"type":"user","message":{"role":"user","content":"x"},"uuid":"q"}'),
+                            ("null", '{"parentUuid":null,"type":"user","message":{"role":"user","content":"x"},"uuid":"q"}'),
+                            ("meta", '{"type":"user","isMeta":true,"message":{"role":"user","content":"x"},"uuid":"q"}'),
+                            ("asst", '{"parentUuid":null,"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"x"}]},"uuid":"q"}')):
+            out, err, code = self.run_tool(s.write(self.dir / name, [*s.jsonl(), extra]))
+            self.assertEqual(code, 0, err)
+            self.assertTrue(ordered(out, ["PROMPT-ONE", "REPLY-ONE", "PROMPT-TWO", "REPLY-TWO"]), (name, out))
+            self.assertIn("left out", err)
+
+    def test_identical_reply_after_a_lost_interruption_shown_once(self):
+        intr = {"type": "text", "text": "[Request interrupted by user]"}
+        s = Session()
+        prev, before = None, []
+        for k in ("plain", "intr", "final"):
+            s._rec("user", {"role": "user", "content": "continue"}, promptId="p")
+            s.copy("user", [*before, {"type": "text", "text": "continue"}])
+            if prev is not None:
+                s.copy("assistant", prev)
+            before = []
+            prev = s.reply("Done.")
+            if k == "intr":
+                s.interrupt()
+                before = [intr]
+        lines = s.jsonl()
+        lost = next(i for i, x in enumerate(lines) if '"uuid"' in x and "[Request interrupted" in x)
+        out, err, code = self.run_tool(s.write(self.dir / "same", [x for i, x in enumerate(lines) if i != lost]), "--tools", "full")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.count("Done."), 3, out)
