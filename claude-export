@@ -1333,7 +1333,56 @@ def block_broken(b) -> bool:
         return True
     if t == "tool_use" and not (isinstance(b.get("id"), str) and isinstance(b.get("name"), str) and isinstance(b.get("input"), dict)):
         return True
-    return t == "tool_result" and not isinstance(b.get("tool_use_id"), str)
+    if t != "tool_result":
+        return False
+    if not isinstance(b.get("tool_use_id"), str):
+        return True
+    if "content" not in b:
+        # (its content's key changed, `"contnt"`: a result with none has
+        # only the keys a result has)
+        return any(k not in RESULT_KEYS for k in b)
+    inner = b["content"]
+    # (an Agent's or a server's result is a list of blocks: one of those
+    # garbled in place loses the result as surely as the outer one)
+    return isinstance(inner, list) and any(inner_block_broken(c) for c in inner)
+
+
+RESULT_KEYS = ("type", "tool_use_id", "content", "is_error", "cache_control")
+
+
+def mended_record(d: dict):
+    """A user or assistant record whose content blocks had a key or kind
+    garbled in place, with those read as what they were; None when there
+    is nothing to mend or the record itself is what is damaged."""
+    message = d.get("message")
+    if d.get("type") not in ("user", "assistant") or not isinstance(message, dict) or not isinstance(message.get("content"), list):
+        return None
+    blocks = []
+    for b in message["content"]:
+        b = mended_block(b)
+        if isinstance(b, dict) and b.get("type") == "tool_result":
+            if "content" not in b:
+                odd = [k for k in b if k not in RESULT_KEYS]
+                if len(odd) == 1:
+                    b = {("content" if k == odd[0] else k): v for k, v in b.items()}
+            if isinstance(b.get("content"), list):
+                b = {**b, "content": [mended_block(c) for c in b["content"]]}
+        blocks.append(b)
+    if blocks == message["content"]:
+        return None
+    return {**d, "message": {**message, "content": blocks}}
+
+
+def inner_block_broken(c) -> bool:
+    """A block inside a tool result missing what its kind must hold."""
+    if not isinstance(c, dict):
+        return False
+    t = c.get("type")
+    if not isinstance(t, str):
+        return True
+    if garbled(c, BLOCK_KEYS) or (t not in BLOCK_TYPES and any(near(t, k) for k in BLOCK_TYPES)):
+        return True
+    return t == "text" and not isinstance(c.get("text"), str)
 
 
 def damaged_records(line: str, number: int, broken: bool = False) -> list[dict]:
@@ -1639,6 +1688,10 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
             d = _loads(line)
             # (written again with less, the uuid already read whole: see below)
             broken = isinstance(d, dict) and not (isinstance(d.get("uuid"), str) and d["uuid"] in first_at) and shape_broken(d, line)
+            if broken and (m := mended_record(d)) is not None and not shape_broken(m, line):
+                # (only a block's key or kind garbled: everything it held is
+                # still there, read as what it was)
+                d, broken = m, False
             if broken:
                 # (read as a record cut short before its uuid, as one cut off
                 # mid-write: what follows it is then rebuilt from the copies)
@@ -1654,8 +1707,12 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
                 for link in ("parentUuid", "logicalParentUuid"):
                     if d.get(link) is not None and not isinstance(d[link], str):
                         d[link] = None  # (malformed: a list or an object names no record)
-            if isinstance(d, dict) and isinstance(d.get("parentUuid"), str) and d["parentUuid"] in renamed and renamed[d["parentUuid"]] != d.get("uuid"):
-                d["parentUuid"] = renamed[d["parentUuid"]]
+                        if link == "parentUuid":
+                            d["_bad_link"] = True  # (never a rewind's: that writes null)
+            for link in ("parentUuid", "logicalParentUuid") if isinstance(d, dict) else ():
+                # (a link written after a uuid was written again names the later one)
+                if isinstance(d.get(link), str) and d[link] in renamed and renamed[d[link]] != d.get("uuid"):
+                    d[link] = renamed[d[link]]
             if isinstance(d, dict) and isinstance(d.get("uuid"), str):
                 digest = hashlib.blake2b(line.encode("utf-8", "surrogatepass"), digest_size=16).digest()
                 if written.get(d["uuid"]) == digest:
@@ -1690,8 +1747,11 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
                 if d.get("type") is None and isinstance(d.get("message"), dict) and d["message"].get("role") in ("user", "assistant"):
                     d["type"] = d["message"]["role"]  # (its type's key garbled: its message says whose it is)
                 if d.get("type") in ("user", "assistant") and "parentUuid" not in d and "logicalParentUuid" not in d:
-                    d["parentUuid"] = "damaged"  # (Claude Code always writes the link: its key was garbled)
-                    d["_link_lost"] = True
+                    if _starts_nothing(d):
+                        d["parentUuid"] = None  # (Claude's message or a result: linked by its place, below)
+                    else:
+                        d["parentUuid"] = "damaged"  # (Claude Code always writes the link: its key was garbled)
+                        d["_link_lost"] = True
             if isinstance(d, dict):
                 msg = d.get("message")
                 if msg is not None and not isinstance(msg, dict):
@@ -1833,11 +1893,26 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
             tidy_message(r["message"])
         if "attachment" in r and not isinstance(r["attachment"], dict):
             r["attachment"] = {}
+        if "isSidechain" in r and not isinstance(r["isSidechain"], bool):
+            # (`"false"`, `0`: a flag written wrong, or changed in place)
+            flag = r["isSidechain"]
+            r["isSidechain"] = flag.strip().lower() == "true" or near(flag.strip().lower(), "true") if isinstance(flag, str) else flag is not None and flag not in (0, [], {})
         for key in ("parentUuid", "logicalParentUuid"):
             if (key in r or r.get("isCompactSummary")) and not (isinstance(r.get(key), str) and r[key]):
                 # (a malformed link, or a summary with none: taken to be to the record before)
                 before = next((x["uuid"] for x in reversed(records[max(0, i - 50) : i]) if bool(x.get("isSidechain")) == bool(r.get("isSidechain"))), None) if key == "parentUuid" and (r.get(key) is not None or r.get("isCompactSummary")) else None
                 r[key] = before
+        if r.get("parentUuid") is None and not r.get("isCompactSummary") and isinstance(r.get("uuid"), str) and (
+            _starts_nothing(r) or r.pop("_bad_link", False) or _went_on(records, i, path)
+        ):
+            # (Claude's message, a tool's result, a prompt queued while it
+            # worked: none starts a conversation, so linked to nothing after
+            # the conversation's messages its link was lost; it follows the
+            # message written before it)
+            before = next((x for x in reversed(records[:i]) if x.get("type") in ("user", "assistant") and bool(x.get("isSidechain")) == bool(r.get("isSidechain")) and isinstance(x.get("uuid"), str)), None)
+            if before is not None:
+                r["parentUuid"] = next(x["uuid"] for x in reversed(records[:i]) if bool(x.get("isSidechain")) == bool(r.get("isSidechain")) and isinstance(x.get("uuid"), str) and x.get("type") in ("user", "assistant", "attachment", "system"))
+                r["_relinked"] = True
     for i, r in enumerate(records):
         if r.get("type") == "corrupt" and r.get("kind") == "user" and not r.get("isCompactSummary") and (text := as_str(r.get("text")).strip()):
             before = next((x for x in reversed(records[max(0, i - 20) : i]) if x.get("type") != "attachment"), None)
@@ -3195,6 +3270,7 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
             far_keys = _message_keys(*copies[hi]) if hi is not None and 0 <= hi < len(copies) else set()
             next_known = next((n for n in range(i, min(len(records), i + 60)) if main(records[n]) and keys_of[id(records[n])] & far_keys), None)
             near_before: set = next((copied(records[j]) for j in range(i - 1, max(-1, i - 60), -1) if copied(records[j])), set())
+            before_is_claude = next((records[j].get("type") == "assistant" for j in range(i - 1, max(-1, i - 60), -1) if main(records[j]) and records[j].get("type") in ("user", "assistant")), False)
             def unwrap_keys(keys: set) -> set:
                 return keys | {("user", t.strip()[:KEY_LEN]) for k in keys if k[0] == "user" for t, _ in unwrapped(k[1])}
 
@@ -3308,6 +3384,15 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                     cut = max((n for n, b in enumerate(blocks) if holds(role, b, near_before)), default=None)
                     blocks = blocks[cut + 1 :] if cut is not None else blocks
                     inside = inside or cut is not None
+                elif role == "assistant" and blocks and holds(role, blocks[0], near_before) and before_is_claude and not any(copies[c][0] == "assistant" for c in range(max(lo, 0), k)):
+                    # (Claude's message the gap opened in, its first copy here,
+                    # its text said elsewhere too so the edge fell short of
+                    # it: what the record before the gap holds is not lost)
+                    cut = 0
+                    while cut + 1 < len(blocks) and holds(role, blocks[cut + 1], near_before):
+                        cut += 1
+                    blocks = blocks[cut + 1 :]
+                    inside = True
 
                 def left_for_cut(t: str, k: int) -> bool:
                     """Whether a user record cut short, after the gap and before
@@ -4657,6 +4742,42 @@ def _drop_held_partials(copies: list, records: list[dict]) -> list:
     return out
 
 
+def _held_texts(records: list[dict]):
+    """A copy's text that differs from a record's by one character
+    changed in place, where no copy holds the record's text as it is: the
+    same message, one of the two damaged. (Shown as the transcript holds it,
+    and not again as a message the transcript lost.) Returns a function
+    noting each copy text, and one giving what to read each as."""
+    by_len: dict = {}
+    for r in records:
+        msg = r.get("message") if r.get("type") in ("user", "assistant") else None
+        content = msg.get("content") if isinstance(msg, dict) else None
+        for b in [{"type": "text", "text": content}] if isinstance(content, str) else content if isinstance(content, list) else ():
+            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str) and len(b["text"]) >= 12:
+                by_len.setdefault((msg.get("role"), len(b["text"])), {}).setdefault(b["text"], r.get("_line", -1) if isinstance(r.get("_line"), int) else -1)
+    seen: set = set()
+    maybe: dict = {}
+
+    def note(role: str, text: str, line) -> None:
+        seen.add(text)
+        same = by_len.get((role, len(text)))
+        if same and text not in same:
+            # (a copy is written after its record: only records before it)
+            maybe.setdefault(text, set()).update(t for t, at in same.items() if -1 < at < line)
+
+    def fixes() -> dict:
+        out = {}
+        for text, same in maybe.items():
+            allowed = 1  # (two characters apart can be two messages: `step 1`, `step 2`)
+            # (a number told apart, `PROMPT0`, `PROMPT1`: two messages, not one damaged)
+            dist = sorted((sum(x != y for x, y in zip(t, text)), t) for t in same if t not in seen and not any(x != y and x.isdigit() and y.isdigit() for x, y in zip(t, text)))
+            if dist and dist[0][0] <= allowed and (len(dist) == 1 or dist[1][0] > dist[0][0]):
+                out[text] = dist[0][1]
+        return out
+
+    return note, fixes
+
+
 def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
     """Claude Code also stores each request it sent to the model
     (`api-request-blob` records: every message, without its uuid). A record
@@ -4682,6 +4803,7 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
                 if isinstance((b.get("input") or {}).get("command"), str):
                     said_cmd[b["id"]] = b["input"]["command"]
     copy_lines: dict[int, int] = {}  # (where each copy is in the file)
+    note_text, text_fixes = _held_texts(records)
     UNREAD_COPY[0] = 1 << 62
     try:
         with open_regular(path, "r", encoding="utf-8-sig", errors="replace") as fh:
@@ -4722,6 +4844,11 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
                         continue
                     msg = {**msg, "role": "user"}
                 tidy_message(msg)
+                if isinstance(msg.get("content"), str):
+                    note_text(msg["role"], msg["content"], number)
+                for b in msg.get("content") if isinstance(msg.get("content"), list) else ():
+                    if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
+                        note_text(msg["role"], b["text"], number)
                 content = msg.get("content")
                 blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content if isinstance(content, list) else []
                 for b in blocks if msg["role"] == "assistant" else ():
@@ -4768,6 +4895,16 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
                         texts[msg["role"]].append(b["text"])
     except OSError:
         return records
+    fix = text_fixes()
+    if fix:
+        for _, blocks in copies:
+            for b in blocks:
+                if isinstance(b, dict) and b.get("type") == "text" and b.get("text") in fix:
+                    b["text"] = fix[b["text"]]
+        for role in texts:
+            texts[role] = [fix.get(t, t) for t in texts[role]]
+        for k in call_said:
+            call_said[k] = [fix.get(t, t) for t in call_said[k]]
     copies = _drop_held_partials(copies, records)
     said_at = sorted(r["_line"] for r in records if r.get("type") in ("user", "assistant", "corrupt") and isinstance(r.get("_line"), int) and not only_results(r))
     told_at = sorted((
@@ -5528,6 +5665,58 @@ def _mark_lost_calls(records: list[dict]) -> None:
             r["_lost_results"] = set(r.get("_lost_results", ())) | {c for c in _tool_blocks(r, "tool_use", "id") if c not in answered}
 
 
+def _went_on(records: list[dict], i: int, path: Path) -> bool:
+    """Whether a prompt linked to nothing followed the conversation before
+    it all the same: what was said just before it was first sent to the
+    model after it. (A rewind to the first prompt leaves what came before
+    on a branch never sent again.)"""
+    r = records[i]
+    if r.get("type") != "user" or not isinstance(r.get("_line"), int) or only_results(r):
+        return False
+    marks: list = []
+    for before in reversed(records[max(0, i - 20) : i]):
+        # (the nearest message before it that says something of its own:
+        # not an interruption's marker, the same each time)
+        if before.get("type") not in ("user", "assistant") or bool(before.get("isSidechain")) != bool(r.get("isSidechain")) or not isinstance(before.get("uuid"), str):
+            continue
+        msg = before.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content if isinstance(content, list) else []
+        for blk in blocks:
+            key = _block_key(before["type"], blk)
+            if key is None or (key[0] == "user" and key[1].startswith("[Request interrupted")):
+                continue
+            # (how its copy writes it: a text, or a call's or a result's id)
+            marks.append(json.dumps(key[1], ensure_ascii=False)[1:-1][:60] if key[0] in ("user", "assistant", "thinking") else key[1])
+        marks = [m for m in marks if len(m) >= 4]
+        if marks:
+            break
+    if not marks:
+        return False
+    try:
+        with open_regular(path, "r", encoding="utf-8-sig", errors="replace") as fh:
+            for number, line in enumerate(fh):
+                if line.startswith(BLOB_START) and any(m in line for m in marks):
+                    return number > r["_line"]  # (its first copy: after the prompt, sent with it)
+    except OSError:
+        pass
+    return False
+
+
+def _starts_nothing(r: dict) -> bool:
+    """A record that can't open a conversation or a rewind: Claude's message,
+    a tool's result, a reminder, a prompt queued while Claude worked."""
+    if r.get("type") == "assistant":
+        return True
+    if r.get("type") == "user":
+        msg = r.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        said = {k[1] for k in _message_keys("user", content) if k[0] == "user"}
+        return bool(r.get("isMeta")) or only_results(r) or (bool(said) and all(t.startswith("[Request interrupted") for t in said))
+    att = r.get("attachment")
+    return r.get("type") == "attachment" and isinstance(att, dict) and att.get("type") == "queued_command"
+
+
 def _is_main_message(r: dict) -> bool:
     return r.get("type") in ("user", "assistant") and bool(r.get("uuid")) and not r.get("isSidechain")
 
@@ -5931,6 +6120,33 @@ def _stray_end(r: dict, records: list[dict]) -> bool:
     return any(_is_main_message(x) for x in records[:at])
 
 
+def _wrong_parent(cur: dict, parent: dict, records: list[dict]) -> bool:
+    """Whether a record's link was changed in place: to a record after it
+    past a prompt or a compaction, or Claude's message linked past a prompt
+    typed after the one it answers (a rewind re-links the prompt, never
+    Claude's reply)."""
+    if cur.get("isSidechain") or not isinstance(parent.get("_idx"), int) or not isinstance(cur.get("_idx"), int):
+        return False
+    if parent["_idx"] > cur["_idx"]:
+        # (a record is now and then written just before its parent; never
+        # with a prompt or a compaction between them)
+        return any(
+            _is_boundary(r) or (
+                r.get("type") == "user" and not r.get("isSidechain") and not r.get("isMeta") and not only_results(r)
+                and isinstance(r.get("uuid"), str) and not _local_record(r) and not _starts_nothing(r)
+            )
+            for r in records[cur["_idx"] + 1 : parent["_idx"]]
+        )
+    if cur.get("type") != "assistant" or parent["_idx"] == cur["_idx"]:
+        return False
+    return any(
+        r.get("type") == "user" and not r.get("isSidechain") and not r.get("isMeta") and not r.get("isCompactSummary") and not only_results(r)
+        and isinstance(r.get("uuid"), str) and r.get("parentUuid") is not None and not _local_record(r)
+        and any(c.get("type") == "assistant" and c.get("parentUuid") == r["uuid"] for c in records[r["_idx"] + 1 : cur["_idx"]])
+        for r in records[parent["_idx"] + 1 : cur["_idx"]]
+    )
+
+
 def active_chain(records: list[dict], since_compact: bool) -> list[dict]:
     """The messages of the branch the session ended on, in order.
 
@@ -6023,9 +6239,11 @@ def active_chain(records: list[dict], since_compact: bool) -> list[dict]:
         if _is_main_message(r) and isinstance(r.get("parentUuid"), str):
             children.setdefault(r["parentUuid"], []).append(r)
     down: set[str] = set()
-    while isinstance(leaf.get("uuid"), str) and leaf["uuid"] not in down and children.get(leaf["uuid"]):
+    while isinstance(leaf.get("uuid"), str) and leaf["uuid"] not in down and (kids := [c for c in children.get(leaf["uuid"], ()) if not _wrong_parent(c, leaf, records)]):
+        # (not a record linked to it in place of its own parent, past a
+        # prompt or a compaction)
         down.add(leaf["uuid"])
-        leaf = max(children[leaf["uuid"]], key=lambda r: r["_idx"])
+        leaf = max(kids, key=lambda r: r["_idx"])
     chain: list[dict] = []
     seen: set[str] = set()
     uncrossed: set[str] = set()
@@ -6035,6 +6253,14 @@ def active_chain(records: list[dict], since_compact: bool) -> list[dict]:
         chain.append(cur)
         parent = cur.get("parentUuid")
         nxt = by_uuid.get(parent) if parent else None
+        if nxt is not None and not _is_boundary(cur) and (nxt["uuid"] in seen or nxt is cur or _wrong_parent(cur, nxt, records)):
+            # (a link changed in place: to itself, to a message after it,
+            # or past the turns before it: it follows the record written
+            # before it)
+            cur["_relinked"] = True
+            nxt, parent = None, "damaged"
+        elif nxt is not None and _is_boundary(cur) and (nxt["uuid"] in seen or nxt["_idx"] > cur["_idx"]):
+            nxt, parent = None, None  # (a compaction's boundary links to nothing: its logical parent says what it follows)
         if since_compact and _opens_compacted(cur):
             above = nxt
             for _ in range(20):
@@ -6093,6 +6319,8 @@ def active_chain(records: list[dict], since_compact: bool) -> list[dict]:
                     up = above if above is not None else (_previous_record(records, up["_idx"], local) if up.get("parentUuid") else None)
                 if target is not None:
                     nxt = target
+        if cur.get("_relinked") and nxt is not None and parent == "damaged":
+            cur["parentUuid"] = nxt["uuid"]  # (what it is shown after, for whatever reads its link next)
         cur = nxt
     chain.reverse()
 
@@ -7923,6 +8151,10 @@ def render_markdown(info: SessionInfo, turns: list[Turn], opts, subagent: bool =
         "",
     ]
     yield "\n".join(lines)
+    if getattr(opts, "left_before", 0) and not subagent:
+        yield f"> ⚠️ ⟦{opts.turn_tag}⟧ _The first message here is linked to nothing, so the {opts.left_before} message(s) written before it in the transcript are left out: the session was rewound to its start there, or that link is damaged._\n\n"
+    if getattr(opts, "stray_left", 0) and not subagent:
+        yield f"> ⚠️ ⟦{opts.turn_tag}⟧ _{opts.stray_left} record(s) linked to no earlier message are left out: they look like stray lines, not part of the conversation._\n\n"
     if forked:
         yield FORK_NOTE
     names = SUBAGENT_ROLES if subagent else {
@@ -8156,7 +8388,8 @@ SECRET_PATTERNS = [
     re.compile(r"\bglc_[A-Za-z0-9+/=_-]{32,}"),  # Grafana Cloud
     re.compile(r"\bglsa_[A-Za-z0-9]{32}_[0-9a-f]{8}\b"),  # Grafana service account
     re.compile(r"\bpat-(?:na|eu)1-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"),  # HubSpot
-    re.compile(r"\bEAA[A-Za-z0-9]{90,}"),  # Meta / Facebook access token
+    re.compile(r"\bEAA[A-Za-z0-9]{90,}|\bEAA(?=[A-Za-z0-9]{0,60}\d)(?=[A-Za-z0-9]{0,60}[a-z])[A-Z][A-Za-z0-9]{40,89}(?![A-Za-z0-9])"),  # Meta / Facebook access token
+    re.compile(r"\bsq0(?:csp|atp|idp)-[A-Za-z0-9_-]{22,}"),  # Square
     re.compile(r"\b[MN][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,38}\b"),  # Discord bot token
     re.compile(r"\b\d{8,10}:AA[A-Za-z0-9_-]{33}\b"),  # Telegram bot token
     re.compile(r"(?<=discord\.com/api/webhooks/)\d+/[A-Za-z0-9_-]{30,}"),  # Discord webhook
@@ -8175,7 +8408,7 @@ SECRET_PART_TRIGGERS = [
     ("sshpass",), ("login",), ("secret-string",), ("put-parameter",), ("assword", "asswd", "assphrase", "asscode"), ("assword", "asswd", "assphrase", "asscode"), ("login",), ("AccountKey=",), ("keyName",), ("ookie:",), ("Password",), ("gh ",), ("gh ",), ("openssl",), ("openssl",), ("openssl",), ("gpg",), ("gpg",), ("Unseal Key",), ("private_key_id",), ("nemonic", "eed", "ecovery"), ("eed", "EED"), ("Env:", "env:"), ("assword", "ASSWORD", "assphrase", "asscode", "pw", "PW", "_pass", "key", "Key", "KEY", "token", "Token", "TOKEN", "secret", "Secret", "SECRET"), ("password-stdin",), ("secret", "vault", "cryptsetup"), ("twine",), ("login", "log-in", "cred", "asic"), ("secret",), ("$(",), ("passe",), ("authtoken", "doctl", "x11vnc", "wpa_passphrase", "rabbitmqctl", "mc", "mcli"), ("wifi-sec", "802-11-wireless"), ("openssl",), ("useradd", "usermod"), ("plink", "pscp", "psftp", "putty"), ("freerdp",), ("login(", "authenticate(", "connect(", "auth("), ("redis-cli",), ("mongo",), ("az ",), ("htpasswd",), ("htpasswd",), ("sudo",), ("uthorization",), ("://",),
     ("=",), ("%3f", "%26"),
     ("aws_secret_access_key", "aws_session_token"), ("sqlcmd", "mosquitto_", "ipmitool", "lftp"), ("storepass", "keypass"), ("ldap",), ("smbclient", "rpcclient"),
-    ("-password",), ("zip",), ("7z",), ("ssh-keygen",), ("chpasswd",), (":",), ("/",), ("assword", "identified"), ("set ", "set\t"), ("securestring",), ("chpasswd",), ("assword",), ("auth", "httpbasic", "credentials.basic"), ("assword", "assphrase", "asscode", "ASSWORD"), ("oken", "OKEN", "ey", "EY", "ecret", "ECRET"), ("curl",), (":_",), ("secret access key", "session token"), ("setx", "config set"), ("<<<",), ("key", "token", "secret is"), ("assword=", "assphrase="), ("assword", "assphrase"), ("assword=", "assphrase="), ("assword", "assphrase", "asscode"), ("access_key_id", "accesskeyid"), ("assword", "assphrase", "asscode", "pass:", "pwd:"),
+    ("-password",), ("zip",), ("7z",), ("ssh-keygen",), ("chpasswd",), (":",), ("/",), ("assword", "identified"), ("set ", "set\t"), ("securestring",), ("chpasswd",), ("assword",), ("auth", "httpbasic", "credentials.basic"), ("assword", "assphrase", "asscode", "ASSWORD"), ("oken", "OKEN", "ey", "EY", "ecret", "ECRET"), ("curl",), (":_",), ("secret access key", "session token"), ("setx", "config set"), ("<<<",), ("key", "token", "secret is"), ("assword=", "assphrase="), ("assword", "assphrase"), ("assword=", "assphrase="), ("assword", "assphrase", "asscode"), ("access_key_id", "accesskeyid"), ("auth", "Auth", "AUTH"), ("seed", "Seed", "SEED", "mnemonic", "Mnemonic", "MNEMONIC", "ecovery", "ECOVERY"), ("assword", "assphrase", "asscode", "pass:", "pwd:"),
 ]
 SECRET_XML_RE = re.compile(r"<([A-Za-z][\w.-]{0,63})>([^<>\s]{4,200})</\1>")
 # `<wsse:Password Type="PasswordText">X</wsse:Password>`, `<Password><Value>X</Value>`
@@ -8510,6 +8743,10 @@ SECRET_PART_PATTERNS = [
     QUOTED_PASSPHRASE_RE := re.compile(r"((?i:\b(?:use|using|with|enter|type|try)[ \t]+(?:the[ \t]+|my[ \t]+|your[ \t]+)?pass(?:word|phrase|code)[ \t]+)[\"'`])((?:[a-z]{3,12}[ \t]+){2,9}[a-z]{3,12}(?:[ \t]+\d{1,4}){0,2})([\"'`])"),
     # An AWS access key id under its own name, even one not 20 characters long
     re.compile(r"((?i:\baws_?access_?key_?id|\baccess_?key_?id)[\"']?[ \t]*[=:][ \t]*[\"']?)((?:AKIA|ASIA)(?![A-Z0-9]*EXAMPLE)[A-Z0-9]{12,40})()(?![A-Za-z0-9])"),
+    # A Twilio auth token after the account's SID: `AC… auth <32 hex>`
+    re.compile(r"((?<![A-Za-z0-9])AC[0-9a-f]{32}\b[^\n]{0,40}?\b(?i:auth(?:[ _-]?token)?)[\"']?[ \t]*[=:]?[ \t]*[\"']?)([0-9a-f]{32})()(?![0-9A-Za-z])"),
+    # A wallet's seed phrase under its name: 12 to 24 words
+    re.compile(r"((?i:\b(?:seed(?:[ _-]?(?:phrase|words))?|mnemonic(?:[ _-]?phrase)?|(?:secret[ _-]?)?recovery[ _-]?(?:phrase|words))\b)[\"']?[ \t]*[=:][ \t]*[\"']?)((?:[a-z]{3,8}[ \t]){11}(?:(?:[a-z]{3,8}[ \t]){3}){0,4}[a-z]{3,8})()(?![ \t]*[a-z])"),
     # Prose: "use password X to log in", "pass: X", "pwd: X"
     re.compile(r"((?i:\b(?:use|using|with|enter|type)[ \t]+(?:the[ \t]+)?pass(?:word|phrase|code)[ \t]+|(?<![\w-])(?:pass|pwd)[ \t]*:[ \t]+)(?:\*{1,2}|_{1,2})?[\"'`]?)"
                r"((?=[^\s\"'`]*\d)(?=[^\s\"'`]*[A-Za-z])[^\s\"'`]{6,64})([\"'`]?)(?=[.,;:!?)\]*_]{0,6}(?:\s|$))"),
@@ -9469,6 +9706,9 @@ def should_mask(kind: str | None, name: str, value: str, style: str) -> bool:
     if " " in value.strip():
         # Prose or a type, not a password: a sentence, a union, many words.
         words = value.split()
+        joined = re.sub(r"[^A-Za-z]", "", value)
+        if kind in ("password", "secret") and style in ("quoted", "env") and 2 <= len(words) <= 4 and all(re.fullmatch(r"[A-Za-z!@#$%^&*?+=~]{4,}", w) for w in words) and len(joined) >= 10 and random_letters(joined) and not looks_fake(joined):
+            return True  # (a few runs of letters in random case: `'wkNhF dnXsiV!'`)
         if kind == "password" and passphrase(words):
             return True
         lower = [w.lower().strip(",") for w in words]
@@ -9520,7 +9760,9 @@ def should_mask(kind: str | None, name: str, value: str, style: str) -> bool:
     ):
         return False  # a name in code (`token: JwtValidatedPayload`)
     opaque = len(value) >= 20 and re.fullmatch(r"[A-Za-z0-9+/=_.-]+", value)
-    if mixed or opaque or opaque_key(value) or (kind == "password" and random_letters(value)):
+    if mixed or opaque or opaque_key(value) or (kind == "password" and random_letters(value)) or (
+        kind == "secret" and style in ("quoted", "env") and len(value) >= 10 and random_letters(value) and not looks_fake(value)
+    ):
         return True  # (opaque_key: 16+ letters in random case, not words)
     # A plain word: a password only where it is clearly a literal value.
     if kind == "secret" and style == "env" and len(value) >= 8 and re.fullmatch(r"[A-Z][A-Z0-9_]*SECRET", leaf):
@@ -12685,12 +12927,15 @@ def cmd_export(args, profiles):
             or (r.get("type") == "system" and (r.get("subtype") == "local_command" or state_notice(r)))
         ) and _stray_end(r, records)
     ]
+    args.stray_left = len(stray) if args.readable else 0
+    args.left_before = 0
     if stray and args.readable:
         warn(f"{len(stray)} record(s) linked to no earlier message were left out: they look like stray lines, not part of the conversation")
     head = next((r for r in chain if r.get("type") in ("user", "assistant")), None)
     if head is not None and head.get("parentUuid") is None and not head.get("isSidechain") and args.readable:
         before = [r for r in records[: next((n for n, x in enumerate(records) if x is head), 0)] if _is_main_message(r) and id(r) not in in_chain]
         if before and not any(_is_boundary(r) for r in chain):
+            args.left_before = len(before)
             warn(f"{len(before)} message(s) before where the conversation starts again were left out: a message there is linked to nothing (a rewind to the start, or a damaged link)")
     deep = [r for r in records if r.get("_too_deep")]
     if deep and args.readable:

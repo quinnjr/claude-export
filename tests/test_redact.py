@@ -337,3 +337,28 @@ class Round121Secrets(unittest.TestCase):
             self.assertNotIn(value, masked(text))
         for text in ('use password "you set earlier"', 'use the password "from the vault"', 'enter password "as shown below"', 'with password "same as above"', "aws_access_key_id = AKIAIOSFODNN7EXAMPLE", "use password field instead"):
             self.assertEqual(masked(text), text)
+
+
+class Round122Secrets(unittest.TestCase):
+    def test_quoted_random_letters_and_more_token_formats(self):
+        for text, value in (
+            ("SESSION_SECRET='wkNhFdnXsiVq'", "wkNhFdnXsiVq"),
+            ('APP_SECRET="wkNhFdnXsiVq"', "wkNhFdnXsiVq"),
+            ("APP_TOKEN='wkNhFdnXsiVq'", "wkNhFdnXsiVq"),
+            ("client_secret='wkNhFdnXsiVq'", "wkNhFdnXsiVq"),
+            ("SESSION_SECRET='wkNhF dnXsiV!'", "dnXsiV"),
+            ("password = 'wkNhF dnXsiV!'", "dnXsiV"),
+            ("AC" "3f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c / auth 9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e", "9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e"),
+            ("square secret sq0csp" "-Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zAb7cDe0fGh", "Ab3dEf6hIj9kLm2nOp5q"),
+            ("token EAA" "CEdEose0cBAZBq7xY2kLmN9pQrS3tUvWx4YzAbCdEfGhIjKlMnOpQrStUv", "EAACEdEose0cBAZBq7xY2"),
+            ("seed: abandon ability able about above absent absorb abstract absurd abuse access accident", "absorb abstract"),
+        ):
+            self.assertNotIn(value, masked(text), text)
+        for text in (
+            "SECRET='HelloWorld'",
+            "secret = 'Hello World'",
+            "the seed: random words go here for a test of how the tool reads a long line",
+            "EAA" "DEFAULTVALUESFORTHECONFIGURATIONOFTHESYSTEMANDMORETEXT",
+            "auth 9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e",
+        ):
+            self.assertEqual(masked(text), text)

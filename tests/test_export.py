@@ -3053,7 +3053,10 @@ class Round117(Base):
             out, err, code = self.run_tool(s.write(self.dir / name, [*s.jsonl(), extra]))
             self.assertEqual(code, 0, err)
             self.assertTrue(ordered(out, ["PROMPT-ONE", "REPLY-ONE", "PROMPT-TWO", "REPLY-TWO"]), (name, out))
-            self.assertIn("left out", err)
+            if name in ("nokey", "null"):
+                self.assertIn("left out", err)  # (a prompt linked to nothing, with no copy after it)
+            # (Claude's message or a reminder starts nothing: its link was
+            # lost, and it is shown after the record written before it)
 
     def test_identical_reply_after_a_lost_interruption_shown_once(self):
         intr = {"type": "text", "text": "[Request interrupted by user]"}
@@ -3181,7 +3184,22 @@ class Round119(Base):
         lines[i] = re.sub(r'"parentUuid":"[^"]*"', '"parentUuid":null', lines[i], count=1)
         out, err, code = self.run_tool(s.write(self.dir / "restart", lines))
         self.assertEqual(code, 0, err)
+        # (reply one was first sent to the model with the second prompt: the
+        # conversation went on there, so its link was damaged, not rewound)
+        self.assertNotIn("were left out", err)
+        self.assertTrue(ordered(out, ["FIRST prompt", "REPLY one", "SECOND prompt", "REPLY two", "THIRD prompt", "REPLY three"]), out)
+        # (a rewind to the start: the second prompt sent on its own, what came
+        # before it never sent again, is left out, and the export says so)
+        s = Session()
+        s.prompt("FIRST prompt here")
+        s.reply("REPLY one text")
+        s.prompt("SECOND prompt here")
+        s.reply("REPLY two text")
+        next(r for r in s.lines if r.get("type") == "user" and "SECOND" in json.dumps(r))["parentUuid"] = None
+        out, err, code = self.run_tool(s.write(self.dir / "rewound"))
+        self.assertEqual(code, 0, err)
         self.assertIn("were left out", err)
+        self.assertIn("linked to nothing", out[: out.find("## Turn 1 ")])
 
 
 class Round120(Base):
@@ -3354,3 +3372,182 @@ class Round121(Base):
             self.assertEqual(code, 0, err)
             self.assertTrue(ordered(out, ["P01 please", "F01 done", "P02 next", "F02 the end"]), (name, out))
             self.assertEqual(out.count("F01 done"), 1, (name, out))
+
+
+class Round122(Base):
+    """Round 122's findings."""
+
+    def _tool_turn(self, tool, content, copies=True):
+        s = Session()
+        s.prompt("PRMA please read")
+        inp = {"command": "cat notes.txt"} if tool == "Bash" else {"description": "look into notes", "prompt": "read notes.txt", "subagent_type": "general-purpose"}
+        call = s.call("toolu_1", tool, inp)
+        result = s.result("toolu_1", content)
+        if copies:
+            s.copy("assistant", call)
+            s.copy("user", [result])
+        answer = s.reply("RPLA it says hello")
+        s.prompt("PRMB thanks", copy=False)
+        s.copy("assistant", answer)
+        s.copy("user", [{"type": "text", "text": "PRMB thanks"}])
+        s.reply("RPLB welcome")
+        return s
+
+    def test_tool_result_with_a_key_inside_it_changed_in_place_is_kept(self):
+        # (an Agent's or an MCP tool's result is a list of blocks: one of
+        # their keys garbled, or the result's own content key, lost it all)
+        listed = [{"type": "text", "text": "OUTMARK the file says hello"}]
+        cases = (
+            ("agentkey", "Agent", listed, '"text":"OUTMARK', '"tXxt":"OUTMARK', "summary"),
+            ("bashkey", "Bash", listed, '"text":"OUTMARK', '"tXxt":"OUTMARK', "full"),
+            ("blocktype", "Bash", listed, '"type":"text","text":"OUTMARK', '"type":"tXxt","text":"OUTMARK', "full"),
+            ("shorter", "Bash", "OUTMARK the file says hello", '"content":"OUTMARK', '"contnt":"OUTMARK', "full"),
+            ("longer", "Bash", "OUTMARK the file says hello", '"content":"OUTMARK', '"conttent":"OUTMARK', "full"),
+            ("escape", "Bash", "OUTMARK the file says hello", '"content":"OUTMARK', '"c\\ntent":"OUTMARK', "full"),
+        )
+        for name, tool, content, old, new, mode in cases:
+            for copies in (True, False):
+                s = self._tool_turn(tool, content, copies)
+                lines = s.jsonl()
+                at = next(i for i, x in enumerate(lines) if '"tool_result"' in x and '"uuid"' in x)
+                self.assertIn(old, lines[at], name)
+                lines[at] = lines[at].replace(old, new, 1)
+                out, err, code = self.run_tool(s.write(self.dir / f"{name}{copies}", lines), "--tools", mode)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(out.count("OUTMARK"), 1, (name, copies, out))
+                self.assertTrue(ordered(out, ["PRMA please", "OUTMARK", "RPLA it says", "PRMB thanks", "RPLB welcome"]), (name, copies, out))
+
+    def test_reply_with_a_character_changed_in_place_is_shown_once(self):
+        # (its copy, intact, read as the same reply: not again as one the
+        # transcript lost, with notes and a warning that records were lost)
+        s, _ = layouts.build(["again", "multi", "intr", "par", "doc", "doc"], True, False)
+        lines = s.jsonl()
+        at = next(i for i, x in enumerate(lines) if '"text":"RPL5a plain answer"' in x and '"uuid"' in x)
+        lines[at] = lines[at].replace("RPL5a plain answer", "RPL5: plain answer")
+        out, err, code = self.run_tool(s.write(self.dir / "one", lines))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.count("plain answer") - out.count("RPL0a plain") - out.count("RPL4a plain"), 1, out)
+        self.assertNotIn("Records are missing", out)
+        self.assertNotIn("lost", err)
+        # (two replies a character apart, each with its copy: both kept)
+        s = Session()
+        s.prompt("P01 run the tests")
+        s.reply("Tests pass: 12 of 12 now")
+        s.prompt("P02 and again")
+        s.reply("Tests pass: 13 of 13 now")
+        s.prompt("P03 thanks")
+        s.reply("F03 welcome")
+        out, err, code = self.run_tool(s.write(self.dir / "two", s.jsonl()))
+        self.assertEqual(code, 0, err)
+        self.assertTrue(ordered(out, ["P01 run", "12 of 12", "P02 and", "13 of 13", "P03 thanks", "F03 welcome"]), out)
+
+    def _three_turns(self):
+        s = Session()
+        s.prompt("first question")
+        a = s.reply("Answer one.")
+        s.prompt("second question")
+        s.copy("assistant", a)
+        b = s.reply("Answer two.")
+        s.prompt("third question")
+        s.copy("assistant", b)
+        s.reply("Answer three.")
+        return s
+
+    def test_link_changed_in_place_keeps_the_turns_before_it(self):
+        # (a link to itself, to a later record, past the turns before it,
+        # or to nothing on Claude's message: it follows the record before)
+        want = ["first question", "Answer one.", "second question", "Answer two.", "third question", "Answer three."]
+        replies = lambda s: [r for r in s.lines if r.get("type") == "assistant"]
+        cases = (
+            ("self", lambda s: replies(s)[1].update(parentUuid=replies(s)[1]["uuid"])),
+            ("forward", lambda s: replies(s)[1].update(parentUuid=replies(s)[2]["uuid"])),
+            ("back", lambda s: replies(s)[2].update(parentUuid=replies(s)[0]["uuid"])),
+            ("null", lambda s: replies(s)[1].update(parentUuid=None)),
+            ("number", lambda s: replies(s)[1].update(parentUuid=7)),
+            ("finalnull", lambda s: replies(s)[2].update(parentUuid=None)),
+            ("finalself", lambda s: replies(s)[2].update(parentUuid=replies(s)[2]["uuid"])),
+            ("finalmissing", lambda s: replies(s)[2].pop("parentUuid")),
+            ("sidechainstring", lambda s: replies(s)[2].update(isSidechain="false")),
+            ("sidechainzero", lambda s: replies(s)[2].update(isSidechain=0)),
+        )
+        for name, change in cases:
+            s = self._three_turns()
+            change(s)
+            out, err, code = self.run_tool(s.write(self.dir / name))
+            self.assertEqual(code, 0, err)
+            self.assertTrue(ordered(out, want), (name, out))
+            body = out[out.find("## Turn 1 "):]
+            for w in want:
+                self.assertEqual(body.count(w), 1, (name, w, out))
+
+    def test_uuid_written_again_by_a_later_record_beside_a_compaction(self):
+        s, want = layouts.build(["thintr", "par", "compact"], True)
+        lines = s.jsonl()
+        r = json.loads(lines[5])
+        r["uuid"] = s.lines[15]["uuid"]
+        lines[5] = json.dumps(r, separators=(",", ":"))
+        out, err, code = self.run_tool(s.write(self.dir / "dup", lines), "--tools", "full", "--thinking")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(ordered(out, want), out)
+
+    def test_reply_opening_like_an_earlier_one_not_shown_twice_in_a_gap(self):
+        s = Session()
+        s.prompt("first question")
+        a = s.reply("Sure.")
+        b = s.reply("Here it is.")
+        s.lines[-1]["message"]["id"] = s.lines[-2]["message"]["id"] = "msg_A"
+        s._rec("user", {"role": "user", "content": "second question"}, promptId="p")
+        s.copy("user", [{"type": "text", "text": "second question"}])
+        s.copy("assistant", a + b)
+        a2 = s.reply("Sure.")
+        b2 = s.reply("Done, the second answer.")
+        s.lines[-1]["message"]["id"] = s.lines[-2]["message"]["id"] = "msg_B"
+        s._rec("user", {"role": "user", "content": "third question"}, promptId="p")
+        s.copy("user", [{"type": "text", "text": "third question"}])
+        s.copy("assistant", a2 + b2)
+        s.reply("Bye.")
+        lines = s.jsonl()
+        k = next(i for i, x in enumerate(lines) if "Done, the second answer." in x and '"uuid"' in x)
+        out, err, code = self.run_tool(s.write(self.dir / "sure", [x for i, x in enumerate(lines) if i != k]))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.count("Sure."), 2, out)
+        self.assertTrue(ordered(out, ["first question", "Sure.", "Here it is.", "second question", "Sure.", "Done, the second answer.", "third question", "Bye."]), out)
+
+    def test_prompt_or_interruption_with_its_link_changed_keeps_what_came_before(self):
+        # (a number never names a rewind; null on a prompt is one only if
+        # what came before it was not then sent to the model with it)
+        for name, kinds, pick, value in (
+            ("promptnumber", ["plain", "plain"], lambda r: r.get("type") == "user" and "PRM1x" in json.dumps(r), 7),
+            ("promptnull", ["plain", "plain"], lambda r: r.get("type") == "user" and "PRM1x" in json.dumps(r), None),
+            ("interruptnull", ["intr", "toolintr", "plain"], lambda r: r.get("type") == "user" and "[Request interrupted" in json.dumps(r), None),
+        ):
+            for pf in (False, True):
+                s, want = layouts.build(kinds, pf)
+                target = [r for r in s.lines if "uuid" in r and pick(r)][-1]
+                target["parentUuid"] = value
+                out, err, code = self.run_tool(s.write(self.dir / f"{name}{pf}"), "--tools", "full", "--thinking")
+                self.assertEqual(code, 0, err)
+                self.assertTrue(ordered(out, want), (name, pf, out))
+
+    def test_link_to_a_later_record_across_a_compaction(self):
+        for kinds, at, to in ((["intr", "compact"], 4, 9), (["multi", "compact"], 3, 9), (["againtool", "compact"], 7, 11)):
+            s, want = layouts.build(kinds, False)
+            lines = s.jsonl()
+            r = json.loads(lines[at])
+            r["parentUuid"] = s.lines[to]["uuid"]
+            lines[at] = json.dumps(r, separators=(",", ":"))
+            out, err, code = self.run_tool(s.write(self.dir / f"fwd{at}{to}", lines), "--tools", "full", "--thinking")
+            self.assertEqual(code, 0, err)
+            self.assertTrue(ordered(out, want), (kinds, out))
+
+    def test_what_a_rewind_like_link_leaves_out_is_noted_in_the_export(self):
+        s, _ = layouts.build(["twocall", "queued", "rewind", "multi"], True)
+        lines = s.jsonl()
+        r = json.loads(lines[21])
+        self.assertIn("PRM3x", lines[21])
+        r["parentUuid"] = None
+        lines[21] = json.dumps(r, separators=(",", ":"))
+        out, err, code = self.run_tool(s.write(self.dir / "rw", lines))
+        self.assertEqual(code, 0, err)
+        head = out[: out.find("## Turn 1 ")]
+        self.assertRegex(head, r"> ⚠️ ⟦\w+⟧ _The first message here is linked to nothing, so the \d+ message\(s\) written before it")
