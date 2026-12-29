@@ -1643,7 +1643,8 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
     (`earlier_session`), and the background tasks that `ended`."""
     records = []
     batches: list[list[str]] = []  # (the calls of each message the copies hold with several)
-    first_at: dict[str, dict] = {}  # (each record as first written, by uuid)
+    first_at: dict[str, dict] = {}
+    early: set = set()  # (uuids first written before the record they link to)  # (each record as first written, by uuid)
     renamed: dict[str, str] = {}  # (a uuid written again elsewhere: the name its later copy goes by)
     written: dict[str, bytes] = {}  # (a digest of each record's line, by uuid: the same record written again adds nothing)
     broken = False
@@ -1719,9 +1720,17 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
                     d[link] = renamed[d[link]]
             if isinstance(d, dict) and isinstance(d.get("uuid"), str):
                 digest = hashlib.blake2b(line.encode("utf-8", "surrogatepass"), digest_size=16).digest()
+                first = first_at.get(d["uuid"])
+                if first is not None and d["uuid"] in early and first.get("parentUuid") in first_at and first.get("parentUuid") == d.get("parentUuid"):
+                    # (first written above the message it follows, as no
+                    # record is: the copy written after that message is where
+                    # it belongs)
+                    early.discard(d["uuid"])
+                    records.remove(first)
+                    first["_line"] = number
+                    records.append(first)
                 if written.get(d["uuid"]) == digest:
                     continue  # (a record written again, word for word)
-                first = first_at.get(d["uuid"])
                 # (or written again with its link lost, null or missing:
                 # still the same record, linked as first written)
                 unlinked = d.get("parentUuid") is None and isinstance(first.get("parentUuid"), str) if first is not None else False
@@ -1765,6 +1774,8 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
                 d["_line"] = number
                 records.append(d)
                 if isinstance(d.get("uuid"), str):
+                    if d["uuid"] not in first_at and isinstance(d.get("parentUuid"), str) and d["parentUuid"] not in first_at:
+                        early.add(d["uuid"])
                     first_at.setdefault(d["uuid"], d)
             else:
                 # A cut-off record can share its line with a complete one.
@@ -1798,12 +1809,64 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
     for n, r in enumerate(records):
         if r.get("type") != "corrupt" and "_recovered" not in r and isinstance(r.get("uuid"), str):
             whole_at.setdefault(r["uuid"], n)
+    # (a tool's result goes after those of calls made before its own: a
+    # record moved up to a fragment of it may not pass one of those)
+    call_order: dict = {}
+    for r in records:
+        if r is not None and r.get("type") == "assistant":
+            for c in _tool_blocks(r, "tool_use", "id"):
+                call_order.setdefault(c, len(call_order))
+
+    def others_between(c: dict, n: int, m: int) -> bool:
+        # (a record stands where it was first written, cut, when what was
+        # written between follows it: a message there that doesn't was
+        # written before it, on another branch)
+        follows = {c.get("uuid")}
+        for x in records[n + 1 : m]:
+            if x is None or not isinstance(x.get("uuid"), str) or x.get("type") not in ("user", "assistant", "attachment", "system"):
+                continue
+            if x.get("parentUuid") in follows:
+                follows.add(x["uuid"])
+            elif x.get("type") in ("user", "assistant"):
+                return True
+        return False
+
+    def passes_earlier_call(c: dict, n: int, m: int) -> bool:
+        if not (c.get("type") == "user" and only_results(c)):
+            return False
+        own = min((call_order[x] for x in _tool_blocks(c, "tool_result", "tool_use_id") if x in call_order), default=None)
+        if own is None:
+            return False
+        return any(
+            x is not None and x.get("type") == "user" and x is not c and only_results(x)
+            and any(call_order.get(y, own) < own for y in _tool_blocks(x, "tool_result", "tool_use_id"))
+            for x in records[n + 1 : m]
+        )
+
+    # (a record written whole twice, the first time above the message it
+    # follows: the second copy, after that message, is where it belongs)
+    last_at: dict = {}
+    for n, r in enumerate(records):
+        if r.get("type") != "corrupt" and "_recovered" not in r and isinstance(r.get("uuid"), str):
+            last_at[r["uuid"]] = n
+    for n, r in enumerate(records):
+        if r is None or r.get("type") == "corrupt" or "_recovered" in r or not isinstance(r.get("uuid"), str):
+            continue
+        m, p = last_at[r["uuid"]], whole_at.get(r.get("parentUuid"), -1)
+        if m > n and n < p < m and records[m].get("parentUuid") == r.get("parentUuid"):
+            records[n] = None
+    whole_at = {}
+    for n, r in enumerate(records):
+        if r is not None and r.get("type") != "corrupt" and "_recovered" not in r and isinstance(r.get("uuid"), str):
+            whole_at.setdefault(r["uuid"], n)
     taken: set = set()
     for n, r in enumerate(records):
         if r is None or not (r.get("type") == "corrupt" or "_recovered" in r) or r.get("uuid") not in whole_at:
             continue
         m = whole_at[r["uuid"]]
-        if m > n and m not in taken and records[m] is not None:
+        # (not above the message it follows: a fragment written before its
+        # parent was is no place for the record)
+        if m > n and m not in taken and records[m] is not None and not n < whole_at.get(records[m].get("parentUuid"), -1) < m and not passes_earlier_call(records[m], n, m) and not others_between(records[m], n, m):
             taken.add(m)
             records[n] = {**records[m], "_line": r.get("_line", records[m].get("_line"))}
             records[m] = None
@@ -1836,7 +1899,7 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
             if parent is not None and c.get("parentUuid") != parent:
                 continue
             said = [k[1] for k in _message_keys(c["type"], (c.get("message") or {}).get("content")) if k[0] == c["type"]]
-            if (start and not any(x.startswith(start[:4000]) for x in said)) or not n < first_child.get(c.get("uuid"), -1) < m:
+            if (start and not any(x.startswith(start[:4000]) for x in said)) or not n < first_child.get(c.get("uuid"), -1) < m or passes_earlier_call(c, n, m):
                 continue
             moved.add(id(c))
             records[n] = {**c, "_line": r.get("_line", c.get("_line"))}
@@ -1887,6 +1950,11 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
     # Links must be strings (a malformed record could hold a list or a dict).
     records = [r for r in records if isinstance(r.get("uuid"), str)]
     records = _lost_batch_calls(path, records, batches)
+    uuid_at: dict = {}
+    uuid_pos: dict = {}
+    for n, r in enumerate(records):
+        uuid_at.setdefault(r["uuid"], r)
+        uuid_pos.setdefault(r["uuid"], n)
     for i, r in enumerate(records):
         r["_idx"] = i
         if (r.get("compactMetadata") or "logicalParentUuid" in r) and not _is_boundary(r) and r.get("type") not in ("user", "assistant", "attachment") and "message" not in r and "attachment" not in r:
@@ -1908,15 +1976,29 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
                 before = next((x["uuid"] for x in reversed(records[max(0, i - 50) : i]) if bool(x.get("isSidechain")) == bool(r.get("isSidechain"))), None) if key == "parentUuid" and (r.get(key) is not None or r.get("isCompactSummary")) else None
                 r[key] = before
         if r.get("parentUuid") is None and not r.get("isCompactSummary") and isinstance(r.get("uuid"), str) and (
-            _starts_nothing(r) or r.pop("_bad_link", False) or _went_on(records, i, path)
+            _starts_nothing(r) or r.pop("_bad_link", False) or _went_on(records, i, path) or _after_a_turn(r)
         ):
             # (Claude's message, a tool's result, a prompt queued while it
             # worked: none starts a conversation, so linked to nothing after
             # the conversation's messages its link was lost; it follows the
             # message written before it)
-            before = next((x for x in reversed(records[:i]) if x.get("type") in ("user", "assistant") and bool(x.get("isSidechain")) == bool(r.get("isSidechain")) and isinstance(x.get("uuid"), str)), None)
+            # (not to a record that follows it: a fragment written before its
+            # parent was, which linked to would make a loop)
+            def after_it(x: dict) -> bool:
+                # (x follows r, or follows a message written after r)
+                if uuid_pos.get(x.get("parentUuid"), -1) >= i:
+                    return True
+                seen: set = set()
+                while isinstance(x, dict) and id(x) not in seen:
+                    up = x.get("parentUuid") if isinstance(x.get("parentUuid"), str) else x.get("logicalParentUuid")
+                    if up == r["uuid"]:
+                        return True
+                    seen.add(id(x))
+                    x = uuid_at.get(up) if isinstance(up, str) else None
+                return False
+            before = next((x for x in reversed(records[:i]) if x.get("type") in ("user", "assistant") and bool(x.get("isSidechain")) == bool(r.get("isSidechain")) and isinstance(x.get("uuid"), str) and not after_it(x)), None)
             if before is not None:
-                r["parentUuid"] = next(x["uuid"] for x in reversed(records[:i]) if bool(x.get("isSidechain")) == bool(r.get("isSidechain")) and isinstance(x.get("uuid"), str) and x.get("type") in ("user", "assistant", "attachment", "system"))
+                r["parentUuid"] = next(x["uuid"] for x in reversed(records[:i]) if bool(x.get("isSidechain")) == bool(r.get("isSidechain")) and isinstance(x.get("uuid"), str) and x.get("type") in ("user", "assistant", "attachment", "system") and not after_it(x))
                 r["_relinked"] = True
     _mend_skipped_links(records)
     if not is_subagent_path(path):
@@ -2132,6 +2214,7 @@ def _mend_skipped_links(records: list[dict]) -> None:
     what lies between."""
     by_id = {r["uuid"]: r for r in records if isinstance(r.get("uuid"), str)}
     holder: dict[str, dict] = {}
+    held_later = {c for x in records if x.get("type") == "assistant" for c in _tool_blocks(x, "tool_use", "id")}
     answered = {x.get("parentUuid") for x in records if x.get("type") == "assistant"}
     last: dict[bool, dict] = {}  # (the message before, any kind)
     spoken: dict[bool, dict] = {}  # (Claude's message or a prompt before: not a result)
@@ -2152,8 +2235,11 @@ def _mend_skipped_links(records: list[dict]) -> None:
     def descends(x: dict | None, r: dict) -> bool:
         # (x follows r: linking r to x would make a loop; x was written
         # early, not r's link changed)
+        # (records are written after what they follow, but for a few out of
+        # order: a walk that has gone well above r won't come back to it)
         seen: set[int] = set()
-        while x is not None and id(x) not in seen:
+        stop = r.get("_idx", -1) - 64
+        while x is not None and id(x) not in seen and x.get("_idx", -1) >= stop:
             if x is r:
                 return True
             seen.add(id(x))
@@ -2174,8 +2260,12 @@ def _mend_skipped_links(records: list[dict]) -> None:
         if parent is None or r.get("_relinked") or bool(parent.get("isSidechain")) != side or parent.get("type") not in ("user", "assistant"):
             continue
         at, there = r.get("_idx", -1), parent.get("_idx", -1)
+        if there > at and as_str(r.get("uuid")).startswith("damaged-"):
+            continue  # (a fragment written early: the whole record comes later)
         if r.get("type") == "user" and only_results(r):
             calls = [holder[c] for c in _tool_blocks(r, "tool_result", "tool_use_id") if c in holder]
+            if not calls and any(c in held_later for c in _tool_blocks(r, "tool_result", "tool_use_id")):
+                continue  # (written before its call: out of order, its link not changed)
             floor = min(calls, key=lambda x: x.get("_idx", -1)) if calls else before
             if floor is None or floor.get("type") not in ("user", "assistant") or descends(floor, r):
                 continue
@@ -4592,6 +4682,20 @@ def slash_prompt(key) -> bool:
     return key[0] == "user" and key[1].lstrip().startswith(("<command-name>", "<command-message>"))
 
 
+def _cut_copy_at_end(path: Path) -> bool:
+    """Whether the file's last line is a copy of a user's message sent to
+    the model, cut off as it was written."""
+    try:
+        with open_regular(path, "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(0, size - (4 << 20)))
+            tail = fh.read().decode("utf-8", errors="replace").rstrip("\r\n").rsplit("\n", 1)[-1]
+    except OSError:
+        return False
+    return tail.startswith(BLOB_START) and '"role":"user"' in tail[:400] and _loads(tail) is None
+
+
 def _copies_after_end(path: Path) -> bool:
     """Whether a copy of a message was written after the file's
     last message: records may have been lost at the very end."""
@@ -5097,7 +5201,7 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
         mine = {k for k in _message_keys("user", (r.get("message") or {}).get("content")) if plain_prompt(k)}
         m = n
         nxt = n + 1  # (past local commands run between them: never sent)
-        while nxt + 1 < len(records) and _local_record(records[nxt]) and records[nxt].get("parentUuid") == records[nxt - 1].get("uuid") and nxt - n < 20:
+        while nxt + 1 < len(records) and (_local_record(records[nxt]) or _after_a_turn(records[nxt])) and records[nxt].get("parentUuid") == records[nxt - 1].get("uuid") and nxt - n < 20:
             nxt += 1
         if not mine and all(x[1].startswith("[Request interrupted") for x in _message_keys("user", (r.get("message") or {}).get("content")) or [("", "")]) and nxt < len(records) and records[nxt].get("parentUuid") == records[nxt - 1].get("uuid") and records[nxt].get("type") == "user":
             m = nxt  # (an interruption, then the prompt typed after it: copied together)
@@ -5786,6 +5890,17 @@ def _mark_lost_calls(records: list[dict]) -> None:
         mid = (r.get("message") or {}).get("id") if r.get("type") == "assistant" and isinstance(r.get("message"), dict) else None
         if mid in gap_mids:
             r["_lost_results"] = set(r.get("_lost_results", ())) | {c for c in _tool_blocks(r, "tool_use", "id") if c not in answered}
+
+
+def _after_a_turn(r: dict) -> bool:
+    """A record Claude Code writes only once a turn has run (how long it
+    took, a hook's run when Claude stopped or a tool finished): linked to
+    nothing, its link was lost."""
+    if r.get("type") == "system":
+        return r.get("subtype") in ("turn_duration", "stop_hook_summary")
+    if r.get("type") == "attachment" and isinstance(r.get("attachment"), dict):
+        return as_str(r["attachment"].get("type")).startswith("hook_")
+    return False
 
 
 def _went_on(records: list[dict], i: int, path: Path) -> bool:
@@ -7957,6 +8072,8 @@ def build_turns(chain: list[dict], opts, subagent: bool = False) -> list[Turn]:
         add(turns[-1].role if turns and turns[-1].role != "summary" else "system", "> ⚠️\U000f4e01 _A record could not be read: the transcript is damaged here._", "")
     elif any(r.get("_trailing_gap") for r in chain):
         add(turns[-1].role if turns and turns[-1].role != "summary" else "system", "> ⚠️\U000f4e01 _Records are missing from the end of the transcript (lost whole, as when a disk fills); what happened there can't be shown._", "")
+    if not subagent and getattr(opts, "cut_copy_end", False):
+        add(turns[-1].role if turns and turns[-1].role != "summary" else "system", "> ⚠️\U000f4e01 _The transcript ends with a copy of a message sent to the model, cut off as it was written: a prompt sent after the last message shown may be lost with it._", "")
     if not subagent and getattr(opts, "end_fragment", None):
         kind, text = opts.end_fragment
         who = "Claude's" if kind == "assistant" else "the user's"
@@ -8560,7 +8677,7 @@ PROSE_PASSWORD_RE = re.compile(
     r"(?:(?:(?:[ \t]+|,[ \t]+which[ \t]+)(?:(?:(?!(?i:pass(?:word|phrase|code))\b)(?:[^\n.;]|\.(?=\S))){0,40}?[ \t])??(?:is|was|are|should[ \t]+be|will[ \t]+be|must[ \t]+be)(?:[ \t]+(?:now|still|actually|currently|just|really|simply))?(?:[ \t]+set[ \t]+to)?(?:[ \t]*:)?"
     r"|[ \t]+(?:(?:was|is|has[ \t]+been|have[ \t]+been|is[ \t]+now|was[ \t]+just|has[ \t]+now[ \t]+been)[ \t]+)?(?:set|changed|reset|updated|rotated|switched)[ \t]+to(?:[ \t]*:)?|[ \t]+to(?:[ \t]*:)?|(?:[ \t]+for[ \t]+[^\s:][^\n:]{0,39}|[ \t]+\([^()\n]{1,40}\))?[ \t]*:|)[ \t]+(?:\*{1,2}|_{1,2})?(?:[\"'`]|[(\[<{])?|[ \t]+\([\"'`]?(?=[^\s()]{6,64}\))))"
     r"((?<=\")[^\"\n]{6,100}(?=\")|(?<=')[^'\n]{6,100}(?=')"
-    r"|(?:(?=[^\s\"'`]*\d)(?=[^\s\"'`]*[A-Za-z])|(?=[a-z]{3,12}(?:-[a-z]{3,12}){3,9}[.,;:!?)]{0,3}(?:\s|$)))[^\s\"'`]{6,64}"
+    r"|(?:(?=[^\s\"'`]*\d)(?=[^\s\"'`]*[A-Za-z])|(?=[a-z]{3,12}(?:-[a-z]{3,12}){2,9}[.,;:!?)]{0,3}(?:\s|$)))[^\s\"'`]{6,64}"
     r"(?:[ \t](?!-)(?=[^\s\"'`]*\d)(?=[^\s\"'`]*[A-Za-z])[^\s\"'`]{3,30}){0,5}"  # (not a flag after it)
     r"|(?=[^\s\"'`]{0,40}[a-z][^\s\"'`]{0,3}[A-Z])(?=[^\s\"'`]{0,40}[A-Z][^\s\"'`]{0,3}[A-Z])[A-Za-z!@#$%^&*?+=~]{8,40})([\"'`]?)(?=[.,;:!?)\]>}*_]{0,6}(?:\s|$|\\{0,3}[\"'](?=[\s,;)\]}]|$)))"
 )
@@ -12021,7 +12138,13 @@ class Redactor:
                             return m.group(0)
                         self.remember(core, password=True)
                         return m.group(1) + MASK + trail + m.group(3)
-                    if not re.search(r"\d", core) and not random_letters(core) and not re.fullmatch(r"[a-z]{3,12}(?:-[a-z]{3,12}){3,9}", core):
+                    three = core.split("-")
+                    # (three words joined, `purple-monkey-dishwasher`, not a
+                    # description: `case-sensitive-ish`, `user-defined-value`)
+                    joined3 = bool(re.fullmatch(r"[a-z]{3,12}(?:-[a-z]{3,12}){2}", core)) and not (PROSE_WORDS | PASSWORD_MESSAGE_WORDS | NAME_PART_WORDS | REFERENCE_PART_WORDS) & set(three) and not any(
+                        re.search(r"(?:ed|ive|ish|ing|able|ible|less|ful|ous|al|ic|ly)$", w) for w in three
+                    )
+                    if not re.search(r"\d", core) and not random_letters(core) and not re.fullmatch(r"[a-z]{3,12}(?:-[a-z]{3,12}){3,9}", core) and not joined3:
                         return m.group(0)  # (a quoted word: `the password is "required"`)
                 if m.re is PROSE_PASSWORD_RE and not re.search(r"\d", core) and not re.search(r"[ -]", core) and not (
                     random_letters(core) and re.search(r"(?i)pass|\bpw\b", m.group(1))
@@ -12507,6 +12630,8 @@ class Redactor:
             if MASK in value or MASK_MARK[0] in value or code_value(value.rstrip(",;")):
                 return m.group(0)
             kind = secret_kind(name)
+            if kind == "secret" and re.search(r"(?:^|_)SECRET$", name, re.I):
+                kind = "password"  # (`JWT_SECRET=mysecretword`: a secret typed, as a password is)
             tail = value[len(value.rstrip(",;")) :]  # (an argument on its own line of code: `password=password,`)
             value = value.rstrip(",;")
             if re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\([\w.,=]*\)", value) and not (value[0].isalpha() and generated_word(value.split("(")[0])):
@@ -13095,7 +13220,9 @@ def cmd_export(args, profiles):
     args.left_before = 0
     if stray and args.readable:
         warn(f"{len(stray)} record(s) linked to no earlier message were left out: they look like stray lines, not part of the conversation")
-    head = next((r for r in chain if r.get("type") in ("user", "assistant")), None)
+    # (the chain's first record, whatever its kind: a notice linked to
+    # nothing starts it as a prompt would)
+    head = next((r for r in chain if r.get("type") in ("user", "assistant") or (r.get("parentUuid") is None and not _is_boundary(r) and r.get("type") in ("system", "attachment"))), None)
     if head is not None and head.get("parentUuid") is None and not head.get("isSidechain") and args.readable:
         before = [r for r in records[: next((n for n, x in enumerate(records) if x is head), 0)] if _is_main_message(r) and id(r) not in in_chain]
         if before and not any(_is_boundary(r) for r in chain[: next((n for n, x in enumerate(chain) if x is head), 0)]):
@@ -13156,6 +13283,16 @@ def cmd_export(args, profiles):
         chain, forked = drop_fork_inheritance(chain)
     args.lost_shown = 0
     args.end_fragment = None if is_subagent else END_FRAGMENTS.get(str(path))
+    # (the last line a prompt's copy, cut: unless the last message shown is
+    # a prompt, whose copy it is, one sent after it may be lost with it)
+    last_said = next((r for r in reversed(chain) if r.get("type") in ("user", "assistant", "corrupt")), None)
+    args.cut_copy_end = (
+        not is_subagent and args.readable and _cut_copy_at_end(path) and not args.end_fragment
+        and not any(r.get("_trailing_gap") for r in chain)
+        and not (last_said is not None and last_said.get("type") == "user" and not only_results(last_said) and not _interrupt_mark(last_said))
+    )
+    if args.cut_copy_end:
+        warn("the transcript's last line, a copy of a message sent to the model, is cut off: a prompt sent after the last message shown may be lost")
     turns = build_turns(chain, args, subagent=is_subagent)
     # (counted as shown: a loss of records the export leaves out is not marked)
     if getattr(args, "other_live_branch", False):
@@ -13352,7 +13489,7 @@ def cmd_export(args, profiles):
     masked = shown_masks if args.redactor.enabled else 0
     if masked:
         warn(
-            f"masked {masked} likely secret(s) as [REDACTED]; masking is best-effort, "
+            f"masked {masked} place(s) that likely hold a secret as [REDACTED] (a secret shown more than once is counted each time); masking is best-effort, "
             "so check before sharing (--no-redact to keep them)"
         )
     if args.redactor.enabled and not args.subagents and not is_subagent and getattr(args, "subs_unread", False):

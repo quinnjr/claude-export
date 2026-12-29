@@ -400,3 +400,20 @@ class Round124Secrets(unittest.TestCase):
             "the password field <E",
         ):
             self.assertEqual(masked(text), text)
+
+
+class Round125Secrets(unittest.TestCase):
+    def test_three_word_passphrase_and_a_word_given_to_a_secret(self):
+        for text, value in (
+            ("my wifi password is purple-monkey-dishwasher", "purple-monkey-dishwasher"),
+            ("SECRET=plainword", "plainword"),
+            ("JWT_SECRET=mysecretword", "mysecretword"),
+        ):
+            self.assertNotIn(value, masked(text), text)
+        for text in (
+            "the password is case-sensitive-ish",
+            "the password is user-defined-value",
+            "password is auto-generated-later",
+            "SECRET=changeme",
+        ):
+            self.assertEqual(masked(text), text)

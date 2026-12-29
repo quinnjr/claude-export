@@ -3733,3 +3733,124 @@ class Round124(Base):
                     out, err, code = self.run_tool(s.write(self.dir / f"no{kinds[1]}{pf}{name}", changed))
                     self.assertEqual(code, 0, err)
                     self.assertNotIn("rewound before the next prompt", out, (kinds, pf, name))
+
+
+class Round125(Base):
+    """Round 125's findings."""
+
+    def test_fragment_written_before_its_parent_does_not_move_the_record(self):
+        # (a cut copy of a record, written above the message it follows: the
+        # record stays where the whole one is, not above its own parent)
+        for kinds in (["plain", "plain"], ["tool", "plain"], ["par", "plain"], ["tool", "rewind"]):
+            for pf in (True, False):
+                s, want = layouts.build(kinds, pf)
+                lines = s.jsonl()
+                recs = [j for j, x in enumerate(lines) if x.startswith('{"parentUuid"') and '"parentUuid":null' not in x]
+                for j in recs:
+                    for cut in (',"type":', ',"timestamp":'):
+                        c = lines[j].index(cut)
+                        for i in sorted({0, max(0, j - 3), max(0, j - 2)}):
+                            changed = lines[:i] + [lines[j][:c]] + lines[i:]
+                            where = f"{kinds[0]}{pf}{j}{i}{cut[2]}"
+                            out, err, code = self.run_tool(s.write(self.dir / where, changed), "--tools", "full", "--thinking")
+                            self.assertEqual(code, 0, err)
+                            self.assertTrue(ordered(out[out.find("## Turn 1 ") :], want), (where, out))
+
+
+    def test_fragment_of_a_rewinds_prompt_above_the_branch_it_left(self):
+        # (a fragment of the prompt typed after a rewind, written just above
+        # the abandoned branch's last message: the prompt is not moved up
+        # past it, so the reply to the prompt stays the prompt's)
+        for kinds in (["multi", "image", "againqueued", "rewind"], ["plain", "tool", "rewind"]):
+            for pf in (True, False):
+                s, want = layouts.build(kinds, pf)
+                lines = s.jsonl()
+                j = max(i for i, x in enumerate(lines) if x.startswith('{"parentUuid"') and '"PRM' in x and '"promptId"' in x)
+                cut = lines[j][: lines[j].index(',"cwd"')]
+                changed = lines[: j - 1] + [cut] + lines[j - 1 :]
+                out, err, code = self.run_tool(s.write(self.dir / f"rw{len(kinds)}{pf}", changed), "--tools", "full", "--thinking")
+                self.assertEqual(code, 0, err)
+                self.assertTrue(ordered(out[out.find("## Turn 1 ") :], want), (kinds, pf, out))
+
+    def test_notice_linked_to_nothing_between_turns_keeps_what_came_before(self):
+        # (a turn's duration or a hook's run, its link nulled in place: the
+        # turns before it stay; another notice linked to nothing is noted)
+        for kind, extra in (
+            ("system", {"subtype": "turn_duration", "durationMs": 1200}),
+            ("attachment", {"attachment": {"type": "hook_success", "hookName": "Stop", "hookEvent": "Stop", "content": "", "exitCode": 0}}),
+            ("system", {"subtype": "informational", "content": "note"}),
+        ):
+            s = Session()
+            s.prompt("QA1 first prompt")
+            s.reply("QA2 first reply")
+            u = "00000000-0000-4000-8000-000000000700"
+            s.lines.append({"parentUuid": None, "isSidechain": False, "type": kind, **extra, "timestamp": "2026-01-01T00:05:00.000Z", "uuid": u, "sessionId": s.sid})
+            s.last = u
+            s.prompt("QA3 second prompt")
+            s.reply("QA4 second reply")
+            out, err, code = self.run_tool(s.write(self.dir / f"null{kind}{extra.get('subtype', '')}"), "--tools", "full")
+            self.assertEqual(code, 0, err)
+            body = out[out.find("## Turn 1 ") :]
+            if extra.get("subtype") == "informational":
+                self.assertIn("left out", out, out)
+                self.assertIn("left out", err)
+            else:
+                self.assertTrue(ordered(body, ["QA1", "QA2", "QA3", "QA4"]), body)
+
+    def test_interrupted_reply_rebuilt_past_a_hook_and_a_slash_command(self):
+        intr = {"type": "text", "text": "[Request interrupted by user]"}
+        for hook in ("system", "attachment"):
+            s = Session()
+            s.prompt("QB1 explain the parser")
+            a = s.reply("QB2 the parser works by")
+            s.interrupt()
+            u = "00000000-0000-4000-8000-000000000800"
+            extra = {"subtype": "turn_duration", "durationMs": 9} if hook == "system" else {"attachment": {"type": "hook_success", "hookName": "Stop", "hookEvent": "Stop", "content": "", "exitCode": 0}}
+            s.lines.append({"parentUuid": s.last, "isSidechain": False, "type": hook, **extra, "timestamp": "2026-01-01T00:05:00.000Z", "uuid": u, "sessionId": s.sid})
+            s.last = u
+            s._rec("user", {"role": "user", "content": "<command-name>/model</command-name>\n            <command-message>model</command-message>\n            <command-args>opus</command-args>"})
+            s._rec("user", {"role": "user", "content": "<local-command-stdout>Set model to opus</local-command-stdout>"})
+            s._rec("user", {"role": "user", "content": "QB3 go on but shorter"}, promptId="p")
+            s.copy("user", [intr, {"type": "text", "text": "QB3 go on but shorter"}])
+            s.copy("assistant", a)
+            s.reply("QB4 short version")
+            lines = [x for x in s.jsonl() if not ("QB2" in x and '"uuid"' in x)]
+            out, err, code = self.run_tool(s.write(self.dir / f"hook{hook}", lines))
+            self.assertEqual(code, 0, err)
+            self.assertTrue(ordered(out[out.find("## Turn 1 ") :], ["QB1", "QB2", "QB3", "QB4"]), out)
+
+    def test_long_session_is_exported_in_linear_time(self):
+        # (four times the turns, about four times as long: a walk to the
+        # session's start for each result took sixteen)
+        took = {}
+        for n in (2000, 8000):
+            s = Session()
+            s.prompt("QC1 start")
+            for k in range(n):
+                call = s.call(f"t{k}", "Bash", {"command": f"echo {k}"}, f"step {k}")
+                r = s.result(f"t{k}", f"out {k}")
+                s.copy("assistant", call)
+                s.copy("user", [r])
+            s.reply("QC2 end")
+            path = s.write(self.dir / f"long{n}")
+            began = time.monotonic()
+            out, err, code = self.run_tool(path, "--tools", "none")
+            took[n] = time.monotonic() - began
+            self.assertEqual(code, 0, err)
+            self.assertIn("QC2 end", out)
+        self.assertLess(took[8000], 9 * took[2000], took)
+
+    def test_cut_prompt_copy_at_the_end_is_noted(self):
+        # (the last prompt lost, its copy, the file's last line, cut before
+        # its text: what was sent after the interruption is noted as lost)
+        s, _ = layouts.build(["par", "intr"], False, final_reply=False)
+        lines = s.jsonl()
+        prompt = max(i for i, x in enumerate(lines) if '"PRM2x' in x and x.startswith('{"parentUuid"'))
+        self.assertEqual(lines[-1][:26], '{"type":"api-request-blob"')
+        changed = lines[:prompt] + lines[prompt + 1 : -1] + [lines[-1][: lines[-1].index("[Request interrupted") + 40]]
+        out, err, code = self.run_tool(s.write(self.dir / "cutend", changed))
+        self.assertEqual(code, 0, err)
+        self.assertIn("cut off as it was written", out)
+        self.assertIn("is cut off", err)
+        out, err, code = self.run_tool(s.write(self.dir / "whole", lines))
+        self.assertNotIn("cut off", out + err)
