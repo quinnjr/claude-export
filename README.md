@@ -49,6 +49,7 @@ By default the file is written to `./<date>-<title>-<id>.md`. If `-o` names a di
 | `--max-output N` | Truncate tool inputs, results and notifications to N characters (default 4000; 0 = no limit) |
 | `--keep-reminders` | Keep `<system-reminder>` blocks embedded in messages |
 | `--no-redact` | Turn secret masking off |
+| `-V, --version` | Print the version and exit |
 
 ## Profiles
 

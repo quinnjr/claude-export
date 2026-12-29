@@ -3875,3 +3875,11 @@ class Round126(Base):
         finally:
             path.chmod(0o600)
             folder.chmod(0o755)
+
+
+class Version(unittest.TestCase):
+    def test_version_flag_prints_the_release(self):
+        for flag in ("--version", "-V"):
+            r = subprocess.run([sys.executable, "-B", str(session.TOOL), flag], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertRegex(r.stdout.strip(), r"^claude-export \d+\.\d+\.\d+$")
