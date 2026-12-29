@@ -43,6 +43,8 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 
+__version__ = "0.1.0"
+
 HOME = Path.home()
 PROFILES_ROOT = HOME / ".local/share/claude-profiles"
 TAIL_BYTES = 512 * 1024
@@ -13815,6 +13817,7 @@ def main():
         help="'list', 'profiles', 'latest', a session-id (prefix), or a .jsonl path. "
         "Omit to pick interactively.",
     )
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("-p", "--profile", help="only search this profile (see `claude-export profiles`)")
     parser.add_argument("--root", action="append", default=[], help="extra profile dir or dir of profiles")
     parser.add_argument("-q", "--query", help="filter list, latest or the picker by text in title, prompt or project")
