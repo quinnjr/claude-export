@@ -1918,6 +1918,7 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
             if before is not None:
                 r["parentUuid"] = next(x["uuid"] for x in reversed(records[:i]) if bool(x.get("isSidechain")) == bool(r.get("isSidechain")) and isinstance(x.get("uuid"), str) and x.get("type") in ("user", "assistant", "attachment", "system"))
                 r["_relinked"] = True
+    _mend_skipped_links(records)
     if not is_subagent_path(path):
         # (a side thread starts linked to nothing: a message flagged as one but
         # linked to the conversation's own, with nothing of a side thread after
@@ -2109,6 +2110,92 @@ def _gap_orphans(records: list[dict]) -> list[int]:
                         break
         found.append(i)
     return found
+
+
+def _interrupt_mark(r: dict) -> bool:
+    """A user record that only says the user interrupted."""
+    content = (r.get("message") or {}).get("content") if r.get("type") == "user" and isinstance(r.get("message"), dict) else None
+    if isinstance(content, str):
+        texts = [content.strip()]
+    elif isinstance(content, list) and all(isinstance(b, dict) and b.get("type") == "text" for b in content):
+        texts = [as_str(b.get("text")).strip() for b in content]
+    else:
+        return False
+    return bool(texts) and all(t.startswith("[Request interrupted") for t in texts)
+
+
+def _mend_skipped_links(records: list[dict]) -> None:
+    """Claude's messages, tools' results and interruptions follow what was
+    written just before them (a result, the call it answers): one linked back
+    past that, or ahead to a later message, had its link changed in place (a
+    rewind relinks a prompt, never these), and taken as written it would hide
+    what lies between."""
+    by_id = {r["uuid"]: r for r in records if isinstance(r.get("uuid"), str)}
+    holder: dict[str, dict] = {}
+    answered = {x.get("parentUuid") for x in records if x.get("type") == "assistant"}
+    last: dict[bool, dict] = {}  # (the message before, any kind)
+    spoken: dict[bool, dict] = {}  # (Claude's message or a prompt before: not a result)
+    def ahead(r: dict, parent: dict) -> bool:
+        # (a parent written later is only out of order when its own line
+        # goes back before this one: through it, or past it, the link was
+        # changed)
+        at, seen, x = r.get("_idx", -1), set(), by_id.get(parent.get("parentUuid")) if isinstance(parent.get("parentUuid"), str) else None
+        while x is not None and id(x) not in seen:
+            if x is r or x.get("_idx", -1) > at:
+                return True
+            if x.get("_idx", -1) < at:
+                return False
+            seen.add(id(x))
+            x = by_id.get(x.get("parentUuid")) if isinstance(x.get("parentUuid"), str) else None
+        return False
+
+    def descends(x: dict | None, r: dict) -> bool:
+        # (x follows r: linking r to x would make a loop; x was written
+        # early, not r's link changed)
+        seen: set[int] = set()
+        while x is not None and id(x) not in seen:
+            if x is r:
+                return True
+            seen.add(id(x))
+            x = by_id.get(x.get("parentUuid")) if isinstance(x.get("parentUuid"), str) else None
+        return False
+
+    for r in records:
+        side = bool(r.get("isSidechain"))
+        before, said = last.get(side), spoken.get(side)
+        parent = by_id.get(r.get("parentUuid")) if isinstance(r.get("parentUuid"), str) else None
+        if r.get("type") in ("user", "assistant", "corrupt"):
+            last[side] = r
+            if not (r.get("type") == "user" and only_results(r)):
+                spoken[side] = r
+        if r.get("type") == "assistant":
+            for c in _tool_blocks(r, "tool_use", "id"):
+                holder.setdefault(c, r)
+        if parent is None or r.get("_relinked") or bool(parent.get("isSidechain")) != side or parent.get("type") not in ("user", "assistant"):
+            continue
+        at, there = r.get("_idx", -1), parent.get("_idx", -1)
+        if r.get("type") == "user" and only_results(r):
+            calls = [holder[c] for c in _tool_blocks(r, "tool_result", "tool_use_id") if c in holder]
+            floor = min(calls, key=lambda x: x.get("_idx", -1)) if calls else before
+            if floor is None or floor.get("type") not in ("user", "assistant") or descends(floor, r):
+                continue
+            if there > at or (there < floor.get("_idx", -1) and not descends(parent, floor)):  # (a result is written after its call, never before what it follows)
+                r["parentUuid"], r["_relinked"] = floor["uuid"], True
+            continue
+        if r.get("type") == "assistant":
+            floor = said
+        elif r.get("type") == "user" and _starts_nothing(r):
+            floor = before
+        elif r.get("type") == "user" and not r.get("isCompactSummary") and parent.get("type") == "user" and not _starts_nothing(parent) and parent["uuid"] in answered:
+            # (a prompt linked to another prompt that Claude answered: a
+            # rewind links a prompt to a reply, never to a prompt)
+            floor = before
+        else:
+            continue
+        if floor is None or floor is parent or floor.get("type") not in ("user", "assistant") or descends(floor, r):
+            continue
+        if (there > at and ahead(r, parent)) or (there < floor.get("_idx", -1) and not descends(parent, floor)):
+            r["parentUuid"], r["_relinked"] = floor["uuid"], True
 
 
 def only_results(r: dict) -> bool:
@@ -3756,6 +3843,16 @@ def _fill_gaps_once(records: list[dict], copies: list[tuple[str, list]], start_o
                     for x in _message_keys("user", as_str(first_prompt.get("text")) or (first_prompt.get("message") or {}).get("content")) for k in pos.get(x, ())
                 )  # (the copy before the prompt's is the one that reply answered: it was written, never sent)
             ):
+                first_prompt["_maybe_rewound"] = True
+            elif (
+                before_gap is not None and first_prompt is not None and before_gap.get("type") == "user"
+                and (_interrupt_mark(before_gap) or (only_results(before_gap) and "[Request interrupted" in json.dumps(before_gap.get("message"))))
+                and not any(r.get("type") == "assistant" or r.get("kind") == "assistant" for r in added[: added.index(first_prompt)])
+                and (sent_in := [k for x in _message_keys("user", as_str(first_prompt.get("text")) or (first_prompt.get("message") or {}).get("content")) for k in pos.get(x, ())])
+                and not any("[Request interrupted" in json.dumps(copies[k][1]) for k in sent_in)
+            ):
+                # (a turn cut short is sent with the prompt typed next, in one
+                # message: a prompt sent alone came after a rewind past it)
                 first_prompt["_maybe_rewound"] = True
             cut_before = [records[j] for j in range(i) if records[j].get("type") == "corrupt" and not as_str(records[j].get("text")).strip()] if lo == -1 else []
             added[0]["_gap_damaged"] = maybe or bool(cut_before) or bool(orphan.get("_tail_cut"))  # (its parent may be the damaged record just before: a cut record, not a loss)
@@ -5589,8 +5686,8 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
         ):
             r["_not_after"] = True
         elif (
-            r.get("type") == "corrupt" and r.get("kind") == "user" and r.get("_from_gap") and as_str(r.get("text")).strip()
-            and last is not None and r.get("parentUuid") == last.get("uuid") and last.get("type") == "assistant"
+            r.get("type") == "corrupt" and r.get("kind") == "user" and (r.get("_from_gap") or r.get("_from_copy")) and as_str(r.get("text")).strip()
+            and last is not None and (r.get("parentUuid") == last.get("uuid") or not (isinstance(r.get("parentUuid"), str) and r["parentUuid"] in have)) and last.get("type") == "assistant"
             and _tool_blocks(last, "text", "text") and not _tool_blocks(last, "tool_use", "id")
             and not (_message_keys("assistant", (last.get("message") or {}).get("content")) & sent)
         ):
@@ -5598,6 +5695,17 @@ def complete_from_copies(path: Path, records: list[dict]) -> list[dict]:
             # was never sent back to the model: its copy was lost, or the
             # conversation was rewound; the turns are kept, and said to be
             # either)
+            r["_maybe_rewound"] = True
+        elif (
+            r.get("type") == "corrupt" and r.get("kind") == "user" and (r.get("_from_gap") or r.get("_from_copy")) and as_str(r.get("text")).strip()
+            and last is not None and last.get("type") == "user"
+            and (_interrupt_mark(last) or (only_results(last) and "[Request interrupted" in json.dumps(last.get("message"))))
+            and not (isinstance(r.get("parentUuid"), str) and r["parentUuid"] == last.get("uuid"))
+            and (sent_with := [blocks for role, blocks in copies if role == "user" and _message_keys("user", as_str(r.get("text")).strip()) & _message_keys(role, blocks)])
+            and not any("[Request interrupted" in json.dumps(blocks) for blocks in sent_with)
+        ):
+            # (a turn cut short is sent with the prompt typed next, in one
+            # message: a prompt sent alone came after a rewind past it)
             r["_maybe_rewound"] = True
         last = r
     return out
@@ -10503,6 +10611,10 @@ KEY_VALUE_TABLE_RE = re.compile(r"(?m)(^[ \t]*Key[ \t]{2,}Value[ \t]*\n)((?:[ \t
 SECRET_HINT_RE = re.compile(r"(?i)pass|pwd|secret|token|key|credential|auth|_pat\b|psk|:(?:\d{4,5}|\*):|\bpw\b|@[\w.-]{1,80}[ \t]*[/:|]|(?:\b7za?|(?:mysql|mariadb)\w*)[ \t][^\n]{0,300}-p")
 
 
+# A redirect or heredoc after a command's last word (`<<EOF`, `<<-'END'`, `< E`).
+REDIRECT_TAIL_RE = re.compile(r"(?<=\S)[ \t]+<{1,2}-?[ \t]*['\"]?[A-Za-z_]\w{0,20}['\"]?[ \t]*$")
+
+
 # A short label before what a line says (`case3: `, `note: `, `- step 2: `).
 LABEL_LINE_RE = re.compile(r"[ \t>*-]*[A-Za-z][\w.-]{0,20}:[ \t]+(?=\S)")
 
@@ -10882,23 +10994,27 @@ class Redactor:
 
     def unlabelled(self, text: str, depth: int) -> str:
         """Mask what lines read as without a label written before them
-        (`case3: "apiKey": "X"`, `note: pwd:X`), which hides a key's start
-        from the patterns that look for it at a line's start."""
+        (`case3: "apiKey": "X"`, `note: pwd:X`), or a redirect or heredoc
+        after them (`password=X <<EOF`), which hide where a key's value starts
+        or ends from the patterns that look for it."""
         lines = text.split("\n")
-        labels = [""] * len(lines)
+        labels, tails = [""] * len(lines), [""] * len(lines)
         for n, line in enumerate(lines):
             m = LABEL_LINE_RE.match(line)
             if m and SECRET_HINT_RE.search(line[m.end() :]) and re.search(r"[:=]", line[m.end() :]):
                 labels[n] = m.group(0)
-        if not any(labels):
+            t = REDIRECT_TAIL_RE.search(line, len(labels[n]))
+            if t and SECRET_HINT_RE.search(line[len(labels[n]) : t.start()]):
+                tails[n] = t.group(0)
+        if not any(labels) and not any(tails):
             return text
-        bare = [line[len(x) :] for line, x in zip(lines, labels)]
+        bare = [line[len(x) : len(line) - len(y)] for line, x, y in zip(lines, labels, tails)]
         count = self.count
         shown = self.text("\n".join(bare), depth + 1).split("\n")
         if len(shown) != len(lines):
             self.count = count
             return text
-        return "\n".join(line if was == now else x + now for line, x, was, now in zip(lines, labels, bare, shown))
+        return "\n".join(line if was == now else x + now + y for line, x, y, was, now in zip(lines, labels, tails, bare, shown))
 
     def unbroken(self, text: str) -> str:
         """Mask the secrets that end at a break no blank stands for, as the
@@ -11043,7 +11159,7 @@ class Redactor:
                 held = "[" + MASK + "]" in once
                 text = self.text(once, 3)
                 return text if held else text.replace("[" + MASK + "]", MASK)  # (a mask masked again)
-        if depth < 3 and ":" in text and SECRET_HINT_RE.search(text):
+        if depth < 3 and (":" in text or "<" in text) and SECRET_HINT_RE.search(text):
             text = self.unlabelled(text, depth)
         if depth < 9 and BREAK_RE.search(text):
             text = self.unbroken(text)
@@ -13070,6 +13186,9 @@ def cmd_export(args, profiles):
             device = None  # standard output itself: as -o - (reopening it would truncate a file it appends to)
     target_name = str(device or out or "standard output")
     tmp_paths: list[str] = []
+    # A file that can be written in a folder that can't: no temp file can sit
+    # beside it, so it is written over in place at the end.
+    in_place = out is not None and out.is_file() and not out.is_symlink() and os.access(out, os.W_OK) and not os.access(out.parent, os.W_OK | os.X_OK)
 
     def private_temp(anonymous: bool):
         """A 0600 temp file with no name, so nothing is left behind even if the
@@ -13077,6 +13196,8 @@ def cmd_export(args, profiles):
         (anonymous=False) sits beside the output, as Linux O_TMPFILE where
         the file system allows (linked in place at the end), else as an
         unlinked file that is copied to a named one only at the end."""
+        if in_place:
+            return tempfile.TemporaryFile()
         if out is None or anonymous or not hasattr(os, "O_TMPFILE"):
             return tempfile.TemporaryFile(dir=out.parent if out is not None else None)
         try:
@@ -13087,6 +13208,19 @@ def cmd_export(args, profiles):
     def swap_in(final) -> None:
         """Give the finished temp file the output's name."""
         final.flush()
+        if in_place:
+            with open(out, "r+b") as dest:
+                try:
+                    os.fchmod(dest.fileno(), 0o600)  # (private, as a file swapped in is)
+                except OSError:
+                    pass
+                final.seek(0)
+                dest.truncate(0)
+                shutil.copyfileobj(final, dest)
+                dest.flush()
+                os.fsync(dest.fileno())
+            final.close()
+            return
         # Nameless: link it beside the output (O_TMPFILE), then swap it in.
         name = str(out.parent / f".claude-export-{os.urandom(6).hex()}.tmp")
         try:

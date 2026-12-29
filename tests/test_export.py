@@ -3632,3 +3632,104 @@ class Round123(Base):
                     body = out[out.find("## Turn 1 ") :]
                     self.assertEqual(body.count(word), 1, (kinds, n, word, body))
                     self.assertNotIn("lost whole", err)
+
+
+class Round124(Base):
+    """Round 124's findings."""
+
+    def test_message_relinked_to_another_that_exists_hides_nothing(self):
+        # (a result, a reply or an interruption linked back to the first
+        # prompt, or ahead to the last message, hid what lay between; a
+        # prompt linked to another prompt likewise: a rewind never does that)
+        for kinds in (["tool", "par", "intr", "plain"], ["par", "toolintr", "think", "plain"]):
+            for pf in (True, False):
+                s, want = layouts.build(kinds, pf)
+                lines = s.jsonl()
+                recs = [(i, json.loads(x)) for i, x in enumerate(lines) if x.startswith('{"parentUuid"')]
+                first, last = recs[0][1]["uuid"], recs[-1][1]["uuid"]
+                for n, (i, r) in enumerate(recs[1:], 1):
+                    prompt = r["type"] == "user" and isinstance(r["message"]["content"], str)
+                    after = recs[n + 1][1]["uuid"] if n + 1 < len(recs) else last
+                    for k, target in enumerate((first, last, after)):
+                        # (the one written next too: a parallel result linked
+                        # to its sibling's result)
+                        if (prompt and target != first) or r["uuid"] == target or (k == 2 and target == last):
+                            continue
+                        changed = lines[:]
+                        changed[i] = json.dumps({**r, "parentUuid": target}, separators=(",", ":"))
+                        where = f"{kinds[0]}{kinds[1]}{pf}{i}t{k}"
+                        out, err, code = self.run_tool(s.write(self.dir / where, changed), "--tools", "full", "--thinking")
+                        self.assertEqual(code, 0, err)
+                        self.assertTrue(ordered(out[out.find("## Turn 1 ") :], want), (where, out))
+
+    def test_parallel_result_relinked_to_its_siblings_result_keeps_its_place(self):
+        # (each call in its own record, each result linked to its call: the
+        # first result's link changed to the second result, written after it)
+        s = Session()
+        s.prompt("PA check both files")
+        c1 = {"type": "text", "text": "PB reading both"}
+        u1 = {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/w/a.py"}}
+        u2 = {"type": "tool_use", "id": "t2", "name": "Read", "input": {"file_path": "/w/b.py"}}
+        s.assistant(c1, u1, u2)
+        s.last = s.lines[-2]["uuid"]
+        r1 = s.result("t1", "PC first file")
+        s.last = s.lines[-2]["uuid"]
+        r2 = s.result("t2", "PD second file")
+        s.copy("assistant", [c1, u1, u2])
+        s.copy("user", [r1, r2])
+        s.reply("PE both read")
+        lines = s.jsonl()
+        recs = [json.loads(x) for x in lines]
+        first = next(i for i, r in enumerate(recs) if "PC first file" in json.dumps(r) and r["type"] == "user")
+        second = next(i for i, r in enumerate(recs) if "PD second file" in json.dumps(r) and r["type"] == "user")
+        self.assertEqual(second, first + 1)
+        changed = lines[:]
+        changed[first] = json.dumps({**recs[first], "parentUuid": recs[second]["uuid"]}, separators=(",", ":"))
+        out, err, code = self.run_tool(s.write(self.dir / "sib", changed), "--tools", "full")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(ordered(out[out.find("## Turn 1 ") :], ["PA check", "PB reading", "PC first", "PD second", "PE both"]), out)
+
+    def test_writable_file_in_a_read_only_folder_is_written_in_place(self):
+        s, _ = layouts.build(["plain", "plain"], True)
+        path = s.write(self.dir / "src")
+        folder = self.dir / "ro"
+        folder.mkdir()
+        target = folder / "out.md"
+        target.write_text("old\n")
+        folder.chmod(0o555)
+        try:
+            out, err, code = self.run_tool(path, "-o", str(target))
+            self.assertEqual(code, 0, err)
+            self.assertIn("RPL1a plain answer", target.read_text())
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(sorted(p.name for p in folder.iterdir()), ["out.md"])
+            out, err, code = self.run_tool(path, "-o", str(folder / "new.md"))
+            self.assertEqual(code, 1)
+        finally:
+            folder.chmod(0o755)
+
+    def test_rewound_turns_are_noted_when_the_new_branch_prompt_is_damaged(self):
+        # (the first prompt after a rewind cut before its link ends, or lost
+        # after a turn cut short: the turns the rewind left behind were shown
+        # as live, with no note)
+        for kinds in (["plain", "plain", "intr", "rewind", "plain"], ["plain", "plain", "toolintr", "rewind", "plain"], ["think", "plain", "rewind", "again"], ["plain", "tool", "rewind", "par", "plain"]):
+            for pf in (True, False):
+                s, want = layouts.build(kinds, pf)
+                lines = s.jsonl()
+                at = next(i for i, x in enumerate(lines) if x.startswith('{"parentUuid"') and '"role":"user","content":"' in x and json.loads(x)["parentUuid"] != json.loads(lines[i - 1 if not lines[i - 1].startswith('{"type":"api') else i - 2]).get("uuid") and i > 2)
+                for name, changed in (("lost", lines[:at] + lines[at + 1 :]), ("cut", lines[:at] + [lines[at][:40]] + lines[at + 1 :])):
+                    where = f"{kinds[2]}{kinds[3]}{pf}{name}"
+                    out, err, code = self.run_tool(s.write(self.dir / where, changed), "--thinking")
+                    self.assertEqual(code, 0, err)
+                    body = out[out.find("## Turn 1 ") :]
+                    if "PRM1x" in body:
+                        self.assertIn("rewound before the next prompt", body, where)
+        for kinds in (["plain", "intr", "plain"], ["plain", "toolintr", "plain"]):
+            for pf in (True, False):
+                s, _ = layouts.build(kinds, pf)
+                lines = s.jsonl()
+                at = max(i for i, x in enumerate(lines[:-1]) if '"PRM2x' in x and x.startswith('{"parentUuid"'))
+                for name, changed in (("lost", lines[:at] + lines[at + 1 :]), ("cut", lines[:at] + [lines[at][:40]] + lines[at + 1 :])):
+                    out, err, code = self.run_tool(s.write(self.dir / f"no{kinds[1]}{pf}{name}", changed))
+                    self.assertEqual(code, 0, err)
+                    self.assertNotIn("rewound before the next prompt", out, (kinds, pf, name))

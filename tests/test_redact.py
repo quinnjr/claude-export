@@ -381,3 +381,22 @@ class Round123Secrets(unittest.TestCase):
             "todo: rename secret_name to vault_name",
         ):
             self.assertEqual(masked(text), text)
+
+
+class Round124Secrets(unittest.TestCase):
+    def test_value_followed_by_a_redirect_or_heredoc(self):
+        for text, value in (
+            ("password=Zq8xVb3nLm2Kp9 <E", "Zq8xVb3nLm2Kp9"),
+            ("token=Zq8xVb3nLm2Kp9 <EOF", "Zq8xVb3nLm2Kp9"),
+            ("PASSWORD=Zq8xVb3nLm2Kp9 <<EOF", "Zq8xVb3nLm2Kp9"),
+            ("PASSWORD=Zq8xVb3nLm2Kp9 <<-'END'", "Zq8xVb3nLm2Kp9"),
+            ("set PGPASSWORD=WinSetPw321 <E", "WinSetPw321"),
+            ("ENV MYSQL_ROOT_PASSWORD DockerfilePw22 <E", "DockerfilePw22"),
+        ):
+            self.assertNotIn(value, masked(text), text)
+        for text in (
+            "cat <<EOF",
+            "read -r password <<EOF",
+            "the password field <E",
+        ):
+            self.assertEqual(masked(text), text)
