@@ -1458,6 +1458,10 @@ def damaged_records(line: str, number: int, broken: bool = False) -> list[dict]:
                     continue  # (a document's or search result's own text, not the prompt's)
                 end = json_string_end(part, m.end())
                 t = cut_json_string(part[m.end() : end])
+                if t is not None and broken and (flip := re.fullmatch(r"(?s)(.*[^\\])[^\\]\}(?:,\{|\]\},?)", t)) and re.match(r'"[a-zA-Z]{2,20}":', part[end : end + 24]):
+                    # (the quote that closed the text changed in place: the
+                    # string ran on into the blocks or keys after it)
+                    t = flip.group(1)
                 if t is not None:
                     texts.append(t)
         if kind in ("user", "assistant") and broken and not texts:
@@ -1885,8 +1889,9 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
     records = _lost_batch_calls(path, records, batches)
     for i, r in enumerate(records):
         r["_idx"] = i
-        if (r.get("compactMetadata") or "logicalParentUuid" in r) and not (isinstance(r.get("type"), str) and isinstance(r.get("subtype"), str)) and "message" not in r and "attachment" not in r:
-            r["type"], r["subtype"] = "system", "compact_boundary"  # (malformed)
+        if (r.get("compactMetadata") or "logicalParentUuid" in r) and not _is_boundary(r) and r.get("type") not in ("user", "assistant", "attachment") and "message" not in r and "attachment" not in r:
+            # (only a compaction record carries these: its type or subtype is malformed, or changed in place)
+            r["type"], r["subtype"] = "system", "compact_boundary"
         if "message" in r and not isinstance(r["message"], dict):
             r["message"] = {}
         elif r.get("message"):
@@ -1913,6 +1918,16 @@ def load_records(path: Path, links: dict | None = None) -> list[dict]:
             if before is not None:
                 r["parentUuid"] = next(x["uuid"] for x in reversed(records[:i]) if bool(x.get("isSidechain")) == bool(r.get("isSidechain")) and isinstance(x.get("uuid"), str) and x.get("type") in ("user", "assistant", "attachment", "system"))
                 r["_relinked"] = True
+    if not is_subagent_path(path):
+        # (a side thread starts linked to nothing: a message flagged as one but
+        # linked to the conversation's own, with nothing of a side thread after
+        # it, had its flag changed in place)
+        by_id = {r["uuid"]: r for r in records if isinstance(r.get("uuid"), str)}
+        side_kids = {r.get("parentUuid") for r in records if r.get("isSidechain")}
+        for r in records:
+            parent = by_id.get(r.get("parentUuid"))
+            if r.get("isSidechain") is True and r.get("type") in ("user", "assistant") and parent is not None and not parent.get("isSidechain") and parent.get("type") in ("user", "assistant") and r["uuid"] not in side_kids:
+                r["isSidechain"] = False
     for i, r in enumerate(records):
         if r.get("type") == "corrupt" and r.get("kind") == "user" and not r.get("isCompactSummary") and (text := as_str(r.get("text")).strip()):
             before = next((x for x in reversed(records[max(0, i - 20) : i]) if x.get("type") != "attachment"), None)
@@ -10488,6 +10503,10 @@ KEY_VALUE_TABLE_RE = re.compile(r"(?m)(^[ \t]*Key[ \t]{2,}Value[ \t]*\n)((?:[ \t
 SECRET_HINT_RE = re.compile(r"(?i)pass|pwd|secret|token|key|credential|auth|_pat\b|psk|:(?:\d{4,5}|\*):|\bpw\b|@[\w.-]{1,80}[ \t]*[/:|]|(?:\b7za?|(?:mysql|mariadb)\w*)[ \t][^\n]{0,300}-p")
 
 
+# A short label before what a line says (`case3: `, `note: `, `- step 2: `).
+LABEL_LINE_RE = re.compile(r"[ \t>*-]*[A-Za-z][\w.-]{0,20}:[ \t]+(?=\S)")
+
+
 def prefixed_runs(lines: list[str]) -> list[tuple[int, int, list[str]]]:
     """Runs of two or more lines that carry the same kind of prefix: (from,
     to, the prefixes)."""
@@ -10786,6 +10805,13 @@ class Redactor:
         """Remember the secrets in text that is left out of the export."""
         if not self.enabled or not text:
             return
+        if len(text) > LEARN_CHUNK and "\n" in text:
+            # (a line written again right after itself holds nothing new: a log
+            # can repeat one line a million times)
+            lines = text.split("\n")
+            kept = [x for n, x in enumerate(lines) if n == 0 or x != lines[n - 1]]
+            if len(kept) < len(lines):
+                text = "\n".join(kept)
         # In pieces of whole lines (a saved output can be huge), overlapping
         # by more than a private key's length.
         start = 0
@@ -10853,6 +10879,26 @@ class Redactor:
             merged[a] = "".join(out) + whole[done:]
             gone.update(range(a + 1, b))
         return "\n".join(merged.get(n, line) for n, line in enumerate(lines) if n not in gone)
+
+    def unlabelled(self, text: str, depth: int) -> str:
+        """Mask what lines read as without a label written before them
+        (`case3: "apiKey": "X"`, `note: pwd:X`), which hides a key's start
+        from the patterns that look for it at a line's start."""
+        lines = text.split("\n")
+        labels = [""] * len(lines)
+        for n, line in enumerate(lines):
+            m = LABEL_LINE_RE.match(line)
+            if m and SECRET_HINT_RE.search(line[m.end() :]) and re.search(r"[:=]", line[m.end() :]):
+                labels[n] = m.group(0)
+        if not any(labels):
+            return text
+        bare = [line[len(x) :] for line, x in zip(lines, labels)]
+        count = self.count
+        shown = self.text("\n".join(bare), depth + 1).split("\n")
+        if len(shown) != len(lines):
+            self.count = count
+            return text
+        return "\n".join(line if was == now else x + now for line, x, was, now in zip(lines, labels, bare, shown))
 
     def unbroken(self, text: str) -> str:
         """Mask the secrets that end at a break no blank stands for, as the
@@ -10997,6 +11043,8 @@ class Redactor:
                 held = "[" + MASK + "]" in once
                 text = self.text(once, 3)
                 return text if held else text.replace("[" + MASK + "]", MASK)  # (a mask masked again)
+        if depth < 3 and ":" in text and SECRET_HINT_RE.search(text):
+            text = self.unlabelled(text, depth)
         if depth < 9 and BREAK_RE.search(text):
             text = self.unbroken(text)
         # GitHub's public key for encrypting secrets (`gh api …/secrets/public-key`):
@@ -12934,7 +12982,7 @@ def cmd_export(args, profiles):
     head = next((r for r in chain if r.get("type") in ("user", "assistant")), None)
     if head is not None and head.get("parentUuid") is None and not head.get("isSidechain") and args.readable:
         before = [r for r in records[: next((n for n, x in enumerate(records) if x is head), 0)] if _is_main_message(r) and id(r) not in in_chain]
-        if before and not any(_is_boundary(r) for r in chain):
+        if before and not any(_is_boundary(r) for r in chain[: next((n for n, x in enumerate(chain) if x is head), 0)]):
             args.left_before = len(before)
             warn(f"{len(before)} message(s) before where the conversation starts again were left out: a message there is linked to nothing (a rewind to the start, or a damaged link)")
     deep = [r for r in records if r.get("_too_deep")]

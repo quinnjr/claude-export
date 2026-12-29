@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -3551,3 +3552,83 @@ class Round122(Base):
         self.assertEqual(code, 0, err)
         head = out[: out.find("## Turn 1 ")]
         self.assertRegex(head, r"> ⚠️ ⟦\w+⟧ _The first message here is linked to nothing, so the \d+ message\(s\) written before it")
+
+
+class Round123(Base):
+    """Round 123's findings."""
+
+    def test_compaction_with_its_type_or_subtype_changed_keeps_what_came_before(self):
+        # (only a fully wrong string, not a near miss, hid the compaction:
+        # everything before it was dropped without a note)
+        for name, old, new in (
+            ("typeempty", '"type":"system"', '"type":""'),
+            ("typebogus", '"type":"system"', '"type":"bogus"'),
+            ("typesummary", '"type":"system"', '"type":"summary"'),
+            ("subempty", '"subtype":"compact_boundary"', '"subtype":""'),
+            ("subother", '"subtype":"compact_boundary"', '"subtype":"informational"'),
+        ):
+            s, want = layouts.build(["plain", "tool", "compact", "plain"], False)
+            lines = s.jsonl()
+            at = next(i for i, x in enumerate(lines) if '"compact_boundary"' in x)
+            self.assertIn(old, lines[at], name)
+            lines[at] = lines[at].replace(old, new, 1)
+            out, err, code = self.run_tool(s.write(self.dir / name, lines))
+            self.assertEqual(code, 0, err)
+            self.assertTrue(ordered(out, ["PRM0x", "RPL0a", "PRM1x", "RPL1c", "PRM3x", "RPL3a", "PRM4x", "RPL4z"]), (name, out))
+
+    def test_rewind_to_start_before_a_compaction_is_noted(self):
+        # (a compaction later on hid the note that messages were left out)
+        s, _ = layouts.build(["plain", "tool", "rewind", "again", "compact", "plain"], False)
+        lines = s.jsonl()
+        at = next(i for i, x in enumerate(lines) if '"go on please"' in x and '"uuid"' in x)
+        r = json.loads(lines[at])
+        r["parentUuid"] = None
+        lines[at] = json.dumps(r, separators=(",", ":"))
+        out, err, code = self.run_tool(s.write(self.dir / "rw", lines))
+        self.assertEqual(code, 0, err)
+        self.assertIn("were left out", err)
+        head = out[: out.find("## Turn 1 ")]
+        self.assertRegex(head, r"> ⚠️ ⟦\w+⟧ _The first message here is linked to nothing, so the \d+ message\(s\) written before it")
+
+    def test_last_reply_flagged_as_a_side_thread_is_kept(self):
+        s, _ = layouts.build(["plain", "tool", "plain"], False)
+        lines = s.jsonl()
+        at = max(i for i, x in enumerate(lines) if '"type":"assistant"' in x)
+        r = json.loads(lines[at])
+        r["isSidechain"] = True
+        lines[at] = json.dumps(r, separators=(",", ":"))
+        out, err, code = self.run_tool(s.write(self.dir / "side", lines))
+        self.assertEqual(code, 0, err)
+        self.assertTrue(ordered(out, ["RPL0a", "RPL1c", "RPL2a", "RPL3z"]), out)
+
+    def test_huge_result_of_one_line_repeated_is_quick(self):
+        s = Session()
+        s.prompt("PRMA show the log")
+        s.call("toolu_1", "Bash", {"command": "cat big.log"})
+        s.result("toolu_1", "line abcdefghij 0123456789 password=Zq8vLm2xRt9pWn4K\n" * 150000)
+        s.reply("RPLA done")
+        started = time.monotonic()
+        out, err, code = self.run_tool(s.write(self.dir / "big"), "--tools", "full")
+        self.assertEqual(code, 0, err)
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertNotIn("Zq8vLm2xRt9pWn4K", out)
+        self.assertIn("RPLA done", out)
+
+    def test_text_whose_closing_quote_changed_in_place_is_shown_once(self):
+        # (the string ran on into the next block: `see image#},{`; read as
+        # different from its copy, it was shown twice and called lost)
+        for kinds in (["image", "plain"], ["plain", "tool", "plain"]):
+            s, _ = layouts.build(kinds, True)
+            lines = s.jsonl()
+            for n, x in enumerate(lines[:-1]):
+                if not x.startswith('{"parentUuid"'):
+                    continue
+                for m in re.finditer(r'"text":"((?:PRM|RPL)[^"]*)"', x):
+                    word = m.group(1).split()[0]
+                    changed = lines[:]
+                    changed[n] = x[: m.end() - 1] + "#" + x[m.end() :]
+                    out, err, code = self.run_tool(s.write(self.dir / f"q{n}{word}", changed))
+                    self.assertEqual(code, 0, err)
+                    body = out[out.find("## Turn 1 ") :]
+                    self.assertEqual(body.count(word), 1, (kinds, n, word, body))
+                    self.assertNotIn("lost whole", err)

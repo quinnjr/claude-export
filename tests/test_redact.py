@@ -362,3 +362,22 @@ class Round122Secrets(unittest.TestCase):
             "auth 9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e",
         ):
             self.assertEqual(masked(text), text)
+
+
+class Round123Secrets(unittest.TestCase):
+    def test_key_after_a_label_on_its_line(self):
+        for text, value in (
+            ('case0: "apiKey": "Lp7oKi3jUh9yGt5r"', "Lp7oKi3jUh9yGt5r"),
+            ('note: "api_key": "Lp2oKi3jUh9yGt5r"', "Lp2oKi3jUh9yGt5r"),
+            ('step 2: "accessToken": "Mq5wNe8rBt2yVu6i"', "Mq5wNe8rBt2yVu6i"),
+            ("case11: pwd:Kj7hGf4dSa1qWe9r", "Kj7hGf4dSa1qWe9r"),
+            ("case10: password: correct horse battery staple", "battery staple"),
+            ("case12: secret: |\n  Lm4nB7vC2xZ9qW5e", "Lm4nB7vC2xZ9qW5e"),
+        ):
+            self.assertNotIn(value, masked(text), text)
+        for text in (
+            "note: the api key is set in settings",
+            "step 2: open the password page and click reset",
+            "todo: rename secret_name to vault_name",
+        ):
+            self.assertEqual(masked(text), text)
