@@ -62,7 +62,7 @@ Claude Code stores each session at `<config-dir>/projects/<encoded-cwd>/<session
 
 ## Secret masking
 
-Masking is on by default. Values that look like API keys, tokens, passwords, private keys and credentials in URLs are replaced with `[REDACTED]`. Values a transcript names as secrets are also masked wherever they appear again. stderr reports how many values were masked.
+Masking is on by default. Values that look like API keys, tokens, passwords, private keys and credentials in URLs are replaced with `[REDACTED]`. Values a transcript names as secrets are also masked wherever they appear again. stderr reports how many places were masked; a secret that appears more than once is counted each time.
 
 Masking is best-effort. It catches the common forms, but it can't promise that nothing slips through. Read the export before you share it.
 
