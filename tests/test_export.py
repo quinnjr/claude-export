@@ -3854,3 +3854,24 @@ class Round125(Base):
         self.assertIn("is cut off", err)
         out, err, code = self.run_tool(s.write(self.dir / "whole", lines))
         self.assertNotIn("cut off", out + err)
+
+
+class Round126(Base):
+    """Round 126's findings."""
+
+    def test_unwritable_output_folder_is_reported_before_the_transcript_is_read(self):
+        s, _ = layouts.build(["plain", "plain"], True)
+        path = s.write(self.dir / "src")
+        folder = self.dir / "ro"
+        folder.mkdir()
+        folder.chmod(0o555)
+        path.chmod(0o000)
+        try:
+            for target in (folder / "new.md", folder, folder / "sub" / "new.md"):
+                out, err, code = self.run_tool(path, "-o", str(target))
+                self.assertEqual(code, 1)
+                self.assertIn("Permission denied", err)
+                self.assertIn("Cannot write", err)
+        finally:
+            path.chmod(0o600)
+            folder.chmod(0o755)

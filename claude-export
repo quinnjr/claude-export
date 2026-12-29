@@ -8632,7 +8632,7 @@ SECRET_PATTERNS = [
     re.compile(r"\bsq0(?:csp|atp|idp)-[A-Za-z0-9_-]{22,}"),  # Square
     re.compile(r"\b[MN][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,38}\b"),  # Discord bot token
     re.compile(r"\b\d{8,10}:AA[A-Za-z0-9_-]{33}\b"),  # Telegram bot token
-    re.compile(r"(?<=discord\.com/api/webhooks/)\d+/[A-Za-z0-9_-]{30,}"),  # Discord webhook
+    re.compile(r"(?<=discord\.com/api/webhooks/)\d+/[A-Za-z0-9_-]{12,}"),  # Discord webhook
 ]
 # One pass for all the token formats (the two key-block patterns need their
 # own passes for their backreferences, and run only when a key header is there).
@@ -8832,7 +8832,7 @@ SECRET_PART_PATTERNS = [
     re.compile(r"(hooks\.slack\.com/(?:services|workflows|triggers)/)([A-Za-z0-9/]{20,})()"),
     # Microsoft Teams and Discord webhooks: the URL is the credential
     re.compile(r"((?:\.webhook\.office\.com/webhookb2|outlook\.office(?:365)?\.com/webhook)/)([A-Za-z0-9@/_-]{20,})()"),
-    re.compile(r"(discord(?:app)?\.com/api(?:/v\d+)?/webhooks/\d{5,25}/)([A-Za-z0-9_-]{20,})()"),
+    re.compile(r"(discord(?:app)?\.com/api(?:/v\d+)?/webhooks/\d{1,25}/)([A-Za-z0-9_-]{12,})()"),
     # IFTTT, Zapier and Mattermost webhooks, and any webhook URL by its name
     re.compile(r"(open\.(?:feishu\.cn|larksuite\.com)/open-apis/bot/v2/hook/)([0-9A-Za-z-]{20,})()"),
     re.compile(r"(maker\.ifttt\.com/(?:trigger/[^\s/]+/(?:json/)?with/key|use)/)([A-Za-z0-9_-]{16,})()"),
@@ -8920,7 +8920,7 @@ SECRET_PART_PATTERNS = [
         r"((?:(?!%26|%23|%3B)[A-Za-z0-9/_.%~+-]){8,})()"
     ),
     # aws configure set aws_secret_access_key X
-    re.compile(r"(\baws[ \t]+configure[ \t]+set[ \t]+(?:[\w.-]+\.)?aws_(?:secret_access_key|session_token)[ \t]+[\"']?)([^\s\"'`]{16,})()"),
+    re.compile(r"(\baws[ \t]+configure[ \t]+set[ \t]+(?:[\w.-]+\.)?aws_(?:secret_access_key|session_token)[ \t]+[\"']?)([^\s\"'`$<{]{6,})()"),
     re.compile(r"(\b(?:(?:sqlcmd|mosquitto_(?:pub|sub|rr)|ipmitool)\b[^\n;&|`]{0,300}?[ \t]-P[ \t]*|lftp\b[^\n;&|`]{0,200}?[ \t]-u[ \t]*[\"']?[^\s,\"'`]{1,80},)[\"']?)([^\s\"'`]{3,})()"),
     # keytool -storepass X -keypass X (each flag on its own)
     re.compile(r"((?<![\w-])-(?:src|dest|new)?(?:store|key)pass[ \t]+[\"']?)([^\s\"'`]{3,})()"),
@@ -9198,6 +9198,17 @@ SECRET_SYMBOL_RE = re.compile(
     r"((?=(?:(?!\\[ntr])[^\s\"'`]){0,200}[;&|(),=<>\[\]][^\s\"'`])(?!(?:(?!\\[ntr])[^\s\"'`]){0,200}?[;&,][A-Za-z_][\w.-]{0,30}[:=][^\s\"'`])[^\s\"'`;&|(),\\](?:(?!\\[ntr])[^\s\"'`]){5,200}?)(?=[\s\"'`]|\\[ntr]|$)"
 )
 # A line of an env file or a shell export: NAME=value to the end of the line
+# (a secret-named variable given a heredoc: `private_key = <<EOF`, the body)
+NAMED_HEREDOC_RE = re.compile(
+    r"(?m)(^[ \t]*(?:export[ \t]+|local[ \t]+|readonly[ \t]+)?(?i:[\w.-]{0,40}(?:password|passwd|passphrase|secret|token|private[_-]?key|api[_-]?key|credentials?)[\w.-]{0,20})[ \t]*[:=]?[ \t]*<<[-~]?[ \t]*(['\"]?)(\w+)\2[^\n]*\n)"
+    r"((?:[^\n]*\n){1,80}?)(?=[ \t]*\3[ \t]*(?:\n|$))"
+)
+# (a config line holding a secret-named key and its value, set apart by spaces:
+# `ldap_bind_pw X`, `api-key X`, `bindpw X`)
+SPACED_SECRET_LINE_RE = re.compile(
+    r"(?m)^([ \t]*(?i:[a-z][\w.]{0,40}[_-](?:password|passwd|passphrase|pass|pw|pwd|secret|token|key)|bindpw|rootpw|passwd|password|passphrase|secret|token)[ \t]+[\"']?)"
+    r"([^\s\"'`$<{][^\s\"'`]{7,200})([\"']?[ \t]*)$"
+)
 ENV_LINE_RE = re.compile(r"(?m)^([ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]{0,63})=)((?:[^\s\"'`\\]|\\[$!@#&*`%^ ](?=\S)){8,65536})(?=[ \t]*$|[ \t]+#[^\n]*$)")  # (not past an escaped `\n` in JSON text)
 SECRET_ASSIGN_RE = re.compile(
     _SECRET_NAME + r"([\"']?[ \t]*(?:=>|(?:[:?]|\|\||\?\?)=|[:=](?!:))[ \t]*(?:&[A-Za-z_][\w-]{0,63}[ \t]+(?=[^\s#&*]))?(?:!{1,2}[A-Za-z][\w-]{0,30}[ \t]+(?=[^\s#&*!]))?(?:[(\[](?=[^\s()\[\]]{4,200}[)\]]))?)"  # (after a YAML anchor or tag: `password: &pw X`, `password: !!str X`)
@@ -9949,6 +9960,13 @@ def should_mask(kind: str | None, name: str, value: str, style: str) -> bool:
         joined = re.sub(r"[^A-Za-z]", "", value)
         if kind in ("password", "secret") and style in ("quoted", "env") and 2 <= len(words) <= 4 and all(re.fullmatch(r"[A-Za-z!@#$%^&*?+=~]{4,}", w) for w in words) and len(joined) >= 10 and random_letters(joined) and not looks_fake(joined):
             return True  # (a few runs of letters in random case: `'wkNhF dnXsiV!'`)
+        if (
+            kind == "password" and style == "quoted" and 2 <= len(words) <= 6
+            and any(re.fullmatch(r"(?=\w*\d)(?=\w*[A-Za-z])\w{2,}[!@#$%^&*?]*", w) and not re.fullmatch(r"(?i)(?:sha|md|utf|base|v|x|h|p|aes|rsa|ed|argon|bcrypt)\d+\w{0,3}|\d+(?:st|nd|rd|th|s|x|px|ms|mb|gb|kb|k|m|h|d)", w) for w in words)
+            and not PASSWORD_MESSAGE_WORDS & {w.lower().strip(",.") for w in words}
+            and not re.search(r"(?i)\b(?:password|passphrase|enter|your|here|example|placeholder|change|chars?|characters|least|must|should|required|secret|token|value|default|empty|none|null|todo|unset|tbd|digits?|letters?|length|min|max)\b", value)
+        ):
+            return True  # (`"S3cr pass with spaces 6"`: a passphrase, not prose)
         if kind == "password" and passphrase(words):
             return True
         lower = [w.lower().strip(",") for w in words]
@@ -10402,7 +10420,14 @@ def looks_fake(value: str) -> bool:
         return True
     if "EXAMPLE" in value:
         return True  # AWS's documented examples (AKIAIOSFODNN7EXAMPLE, …EXAMPLEKEY)
-    return any(run in lower for run in ("0123456789", "abcdefghij", "123456789", "qwertyuiop"))
+    if not any(run in lower for run in ("0123456789", "abcdefghij", "123456789", "qwertyuiop")):
+        return False
+    # (what is left once the runs are taken out: a word or a few characters is a
+    # dummy, `password123456789`; letters in mixed case with digits around the
+    # run are a real value that happens to hold one, `S3CRkey…qwertyuiop12…`)
+    rest = re.sub(r"(?i)(?:0?123456789|1234567890)0?(?:abcdef)?|abcdefghij[a-z]*|qwertyuiop", "", value)
+    classes = sum(bool(re.search(c, rest)) for c in ("[a-z]", "[A-Z]", r"\d", r"[^A-Za-z0-9]"))
+    return len(rest) < 6 or classes < 3 or re.fullmatch(r"[A-Za-z]*[-_.]?[a-z_-]*", rest) is not None
 
 
 FRAGMENT = 16  # piece length for fragments of masked tokens
@@ -12924,6 +12949,29 @@ class Redactor:
             text = SECRET_SYMBOL_RE.sub(mask_symbols, text)
         if "=" in text:
             text = ENV_LINE_RE.sub(env_line, text)
+        if "<<" in text:
+            def named_heredoc(m: re.Match) -> str:
+                lines = m.group(4).split("\n")
+                out = []
+                for line in lines:
+                    word = line.strip()
+                    if len(word) >= 6 and not re.search(r"\s", word) and not word.startswith(("$", "-----")) and MASK not in word and not is_slot(word) and not looks_fake(word):
+                        self.remember(word, password=True)
+                        out.append(line.replace(word, MASK))
+                    else:
+                        out.append(line)
+                return m.group(1) + "\n".join(out)
+
+            text = NAMED_HEREDOC_RE.sub(named_heredoc, text)
+
+        def spaced_line(m: re.Match) -> str:
+            value = m.group(2)
+            if MASK in value or is_slot(value) or looks_fake(value) or "/" in value or not (re.search(r"\d", value) and re.search(r"[A-Za-z]", value)) or re.fullmatch(r"[\w-]+\.\w{1,5}", value):
+                return m.group(0)  # (a path, a file name, a word)
+            self.remember(value, password=True)
+            return m.group(1) + MASK + m.group(3)
+
+        text = SPACED_SECRET_LINE_RE.sub(spaced_line, text)
         return SECRET_ASSIGN_RE.sub(mask, text)
 
     def value(self, v, key: str | None = None):
@@ -13144,6 +13192,29 @@ def guard_stderr(source: Path, profiles: dict) -> None:
     sys.exit("Refusing to export: standard error is a transcript, a .jsonl file or a file in a Claude profile's projects folder, which messages would be written into")
 
 
+def unwritable(output: str | None) -> None:
+    """Stop before reading the transcript when the output named with -o is
+    in a folder that can't be written (a big session takes a while to read)."""
+    if not output or output == "-" or os.path.abspath(os.path.expanduser(output)).startswith(("/dev/", "/proc/")):
+        return
+    out = Path(output).expanduser()
+    try:
+        if out.is_symlink():
+            return  # (where it leads is decided later)
+        if out.is_dir() or output.endswith(("/", os.sep)):
+            folder, file = out, None
+        else:
+            folder, file = out.parent, out
+        if file is not None and file.is_file() and os.access(file, os.W_OK):
+            return  # (written in place when its folder can't be)
+        while not folder.exists() and folder != folder.parent:
+            folder = folder.parent  # (missing folders are made in the nearest that exists)
+        if folder.is_dir() and not os.access(folder, os.W_OK | os.X_OK):
+            sys.exit(f"Cannot write {out}: Permission denied")
+    except OSError:
+        return
+
+
 def cmd_export(args, profiles):
     if args.target:
         profile, path = resolve_target(args.target, profiles, args.profile, args.query)
@@ -13152,6 +13223,7 @@ def cmd_export(args, profiles):
     if path.is_symlink():
         path = Path(os.path.realpath(path))  # (its subagents are beside the file, not the link)
     guard_stderr(path, profiles)
+    unwritable(args.output)
     try:
         size = path.stat().st_size
         if args.subagents and not is_subagent_path(path):

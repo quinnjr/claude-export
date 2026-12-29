@@ -417,3 +417,30 @@ class Round125Secrets(unittest.TestCase):
             "SECRET=changeme",
         ):
             self.assertEqual(masked(text), text)
+
+
+class Round126Secrets(unittest.TestCase):
+    def test_secrets_reviewer_b_found_in_round_126(self):
+        for text, value in (
+            ("private_key = <<EOF\nHd8kWq2LmZp\nEOF", "Hd8kWq2LmZp"),
+            ("aws configure set aws_secret_access_key Kq2mW9xLp4Tz", "Kq2mW9xLp4Tz"),
+            ("ldap_bind_pw Wq7LdapBnd44", "Wq7LdapBnd44"),
+            ("api-key Zx9SpaceKey48", "Zx9SpaceKey48"),
+            ("https://discord.com/api/webhooks/1234/Dq5Wm9Xz7Lp2Kd0", "Dq5Wm9Xz7Lp2Kd0"),
+            ('password: "Hq3R pass with spaces U6"', "Hq3R pass with spaces U6"),
+            ("AWS_SECRET_ACCESS_KEY=Hq3RawsKeyBBB2xyzQWERTYuiop1234567890ab", "Hq3RawsKeyBBB2xyzQWERTYuiop1234567890ab"),
+            ("aws_secret_access_key = Hq3RawsA9xyzQWERTYuiop1234567890abcdEFGH", "Hq3RawsA9xyzQWERTYuiop1234567890abcdEFGH"),
+            ("token: Hq3RtokRRR18abcdefghijkl", "Hq3RtokRRR18abcdefghijkl"),
+            ("password: Summer123456789!", "Summer123456789!"),
+        ):
+            self.assertNotIn(value, masked(text), text)
+        for text in (
+            "API_KEY=sk" "-test-1234567890",
+            "token: abcdefghijklmnop",
+            'password: "must be 8 chars long"',
+            'password: "use sha256 hashing"',
+            "ldap_bind_pw /etc/ldap.secret",
+            "api-key rotation",
+            "cert = <<EOF\nHd8kWq2LmZp\nEOF",
+        ):
+            self.assertEqual(masked(text), text)
